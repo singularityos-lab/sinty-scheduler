@@ -1,0 +1,95 @@
+package sinty.scheduler
+
+struct ByteSpan {
+    Data *const u8
+    Count usize
+}
+
+struct LineReader {
+    Offset usize = 0
+}
+
+fn span(data *const u8, count usize) ByteSpan {
+    ByteSpan { Data = data Count = count }
+}
+
+fn subspan(value ByteSpan, start usize, end usize) ByteSpan {
+    if start == 0 return span(value.Data, end)
+    // SAFETY: callers bound both offsets by value.Count.
+    unsafe {
+        return span(value.Data + start, end - start)
+    }
+}
+
+fn byteAt(value ByteSpan, index usize) u8 {
+    // SAFETY: callers check the index against value.Count before reading.
+    unsafe {
+        return *(value.Data + index)
+    }
+}
+
+fn findByte(value ByteSpan, needle u8, from usize) usize {
+    var index = from
+    while index < value.Count {
+        if byteAt(value, index) == needle return index
+        index += 1
+    }
+    value.Count
+}
+
+fn lastByte(value ByteSpan, needle u8) Option<usize> {
+    var index = value.Count
+    while index > 0 {
+        index -= 1
+        if byteAt(value, index) == needle return .Some(index)
+    }
+    .None
+}
+
+fn nextLine(value ByteSpan, &reader LineReader) ByteSpan {
+    const start = reader.Offset
+    const end = findByte(value, 10, start)
+    reader.Offset = end
+    if end < value.Count {
+        reader.Offset += 1
+    }
+    subspan(value, start, end)
+}
+
+fn startsWith(value ByteSpan, literal *const u8, length usize) bool {
+    if value.Count < length return false
+    var index usize = 0
+    // SAFETY: the literal has length readable bytes.
+    unsafe {
+        while index < length {
+            if byteAt(value, index) != *(literal + index) return false
+            index += 1
+        }
+    }
+    true
+}
+
+fn equals(value ByteSpan, literal *const u8, length usize) bool {
+    value.Count == length && startsWith(value, literal, length)
+}
+
+fn endsWith(value ByteSpan, literal *const u8, length usize) bool {
+    if value.Count < length return false
+    startsWith(subspan(value, value.Count - length, value.Count), literal, length)
+}
+
+fn whitespace(byte u8, spacesOnly bool) bool {
+    byte == 32 || (!spacesOnly && (byte == 9 || byte == 13))
+}
+
+fn trimSpace(value ByteSpan, spacesOnly bool) ByteSpan {
+    var start usize = 0
+    var end = value.Count
+    while start < end && whitespace(byteAt(value, start), spacesOnly) {
+        start += 1
+    }
+    while end > start && whitespace(byteAt(value, end - 1), spacesOnly) {
+        end -= 1
+    }
+    subspan(value, start, end)
+}

@@ -1,0 +1,271 @@
+package sinty.scheduler
+
+struct SchedulerFile {
+    Data *u8
+    Count usize
+}
+
+extern c fn schedulerDirOpen(path *const u8) *void as sinty_scheduler_dir_open
+extern c fn schedulerDirClose(handle *void) void as sinty_scheduler_dir_close
+extern c fn schedulerDirNext(handle *void) *const u8 as sinty_scheduler_dir_next
+extern c fn schedulerReadFile(
+    path *const u8,
+    &file SchedulerFile
+) i32 as sinty_scheduler_read_file
+extern c fn schedulerWriteFile(
+    path *const u8,
+    text *const u8,
+    count usize
+) i32 as sinty_scheduler_write_file
+extern c fn schedulerQueuePath(
+    disk *const u8,
+    property *const u8
+) *u8 as sinty_scheduler_queue_path
+extern c fn schedulerLimitLookup(disk *const u8) *const u8 as sinty_scheduler_limit_lookup
+extern c fn schedulerLimitRemember(
+    disk *const u8,
+    text *const u8,
+    count usize
+) void as sinty_scheduler_limit_remember
+extern c fn schedulerLimitForget(disk *const u8) void as sinty_scheduler_limit_forget
+extern c fn schedulerRelease(value *void) void as sinty_scheduler_release
+extern c fn schedulerWarnQueue(disk *const u8) void as sinty_scheduler_warn_queue
+
+extern c fn Attach() void as sinty_scheduler_attach {
+    changeQueues(true)
+}
+
+extern c fn Detach() void as sinty_scheduler_detach {
+    changeQueues(false)
+}
+
+fn changeQueues(attaching bool) void {
+    // SAFETY: the directory and borrowed names remain valid while processing each entry.
+    unsafe {
+        const handle = schedulerDirOpen(cString("/sys/block"))
+        if isNull(handle) return
+        while true {
+            const name = schedulerDirNext(handle)
+            if isNull(name) break
+            if !EligibleDisk(name, terminatedLength(name)) continue
+            if attaching {
+                attachQueue(name)
+            } else {
+                detachQueue(name)
+            }
+        }
+        schedulerDirClose(handle)
+    }
+}
+
+fn terminatedLength(text *const u8) usize {
+    var count usize = 0
+    // SAFETY: text is a terminated C string.
+    unsafe {
+        while *(text + count) != 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+fn rotational(disk *const u8) bool {
+    // SAFETY: paths are allocated by the native adapter and released here.
+    unsafe {
+        const path = schedulerQueuePath(disk, cString("rotational"))
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        const read = schedulerReadFile(path, &file)
+        schedulerRelease(path)
+        if read == 0 return true
+        const result = file.Count > 0 && *file.Data == 49
+        schedulerRelease(file.Data)
+        return result
+    }
+}
+
+struct QueueState {
+    Known bool
+    IsSinty bool
+}
+
+fn activeQueue(path *const u8) QueueState {
+    // SAFETY: path is terminated and file contents stay live through the bounded parse.
+    unsafe {
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        if schedulerReadFile(path, &file) == 0 {
+            return QueueState { Known = false IsSinty = false }
+        }
+        const count = boundedLength(file.Count, 256)
+        var selection = SchedulerSpan { Start = 0 Length = 0 }
+        const found = ActiveScheduler(file.Data, count, &selection)
+        const isSinty = found && equals(
+            span(file.Data + selection.Start, selection.Length),
+            cString("sinty"),
+            5
+        )
+        schedulerRelease(file.Data)
+        return QueueState { Known = found IsSinty = isSinty }
+    }
+}
+
+fn boundedLength(size usize, limit usize) usize {
+    size if size < limit else limit
+}
+
+fn attachQueue(disk *const u8) void {
+    if rotational(disk) return
+    // SAFETY: disk is a borrowed directory name and both queue paths are owned here.
+    unsafe {
+        const path = schedulerQueuePath(disk, cString("scheduler"))
+        const active = activeQueue(path)
+        if !active.Known || active.IsSinty {
+            schedulerRelease(path)
+            return
+        }
+        const changed = schedulerWriteFile(path, cString("sinty"), 5)
+        schedulerRelease(path)
+        if changed == 0 {
+            schedulerWarnQueue(disk)
+            return
+        }
+        limitQueue(disk)
+    }
+}
+
+fn limitQueue(disk *const u8) void {
+    // SAFETY: disk stays live and any remembered contents are copied by the native adapter.
+    unsafe {
+        const path = schedulerQueuePath(disk, cString("max_sectors_kb"))
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        if schedulerReadFile(path, &file) != 0 {
+            if isNull(schedulerLimitLookup(disk)) {
+                schedulerLimitRemember(disk, file.Data, boundedLength(file.Count, 32))
+            }
+            schedulerRelease(file.Data)
+            discard schedulerWriteFile(path, cString("512"), 3)
+        }
+        schedulerRelease(path)
+    }
+}
+
+fn detachQueue(disk *const u8) void {
+    // SAFETY: the queue path is owned and the remembered value lives until removal.
+    unsafe {
+        const path = schedulerQueuePath(disk, cString("scheduler"))
+        const active = activeQueue(path)
+        if active.Known && active.IsSinty {
+            discard schedulerWriteFile(path, cString("none"), 4)
+            const limit = schedulerLimitLookup(disk)
+            if !isNull(limit) {
+                const sizePath = schedulerQueuePath(disk, cString("max_sectors_kb"))
+                discard schedulerWriteFile(sizePath, limit, terminatedLength(limit))
+                schedulerRelease(sizePath)
+                schedulerLimitForget(disk)
+            }
+        }
+        schedulerRelease(path)
+    }
+}
+
+extern c fn schedulerJoinPath(
+    first *const u8,
+    second *const u8,
+    third *const u8
+) *u8 as sinty_scheduler_join_path
+extern c fn schedulerIsDir(path *const u8) i32 as sinty_scheduler_is_dir
+extern c fn schedulerBuffer(count usize) *u8 as sinty_scheduler_buffer
+extern c fn schedulerScopeMarked(path *const u8) i32 as sinty_scheduler_scope_marked
+extern c fn schedulerScopeRemember(path *const u8) void as sinty_scheduler_scope_remember
+
+extern c fn SetClass(
+    kind *const u8,
+    kindSize usize,
+    path *const u8,
+    pathSize usize
+) bool as sinty_scheduler_set_class {
+    if kindSize > 1023 || pathSize > 1023 - kindSize return false
+    const count = kindSize + pathSize + 1
+    // SAFETY: kind and path cover their given lengths; buffer is sized for both and one space.
+    unsafe {
+        const bytes = schedulerBuffer(count)
+        copyClassBytes(bytes, kind, kindSize)
+        *(bytes + kindSize) = 32
+        copyClassBytes(bytes + kindSize + 1, path, pathSize)
+        const classes = cString("/sys/kernel/sinty_scheduler/classes")
+        const written = schedulerWriteFile(classes, bytes, count)
+        schedulerRelease(bytes)
+        return written != 0
+    }
+}
+
+fn copyClassBytes(dest *u8, src *const u8, count usize) void {
+    var position usize = 0
+    // SAFETY: the two disjoint buffers cover count bytes.
+    unsafe {
+        while position < count {
+            *(dest + position) = *(src + position)
+            position += 1
+        }
+    }
+}
+
+extern c fn ScanScopes() void as sinty_scheduler_scan_scopes {
+    // SAFETY: the initial relative cgroup path is a static terminated string.
+    unsafe {
+        markShells(cString("/user.slice"), 4)
+    }
+}
+
+fn cgroupPath(relative *const u8) *u8 {
+    // SAFETY: relative is terminated and static fragments live for the process.
+    unsafe {
+        return schedulerJoinPath(cString("/sys/fs/cgroup"), relative, cString(""))
+    }
+}
+
+fn markShells(relative *const u8, depth u32) void {
+    if depth == 0 || terminatedLength(relative) > 1023 - 14 return
+    // SAFETY: directory names remain borrowed until the next read from the same handle.
+    unsafe {
+        const full = cgroupPath(relative)
+        const handle = schedulerDirOpen(full)
+        schedulerRelease(full)
+        if isNull(handle) return
+        while true {
+            const name = schedulerDirNext(handle)
+            if isNull(name) break
+            visitScope(relative, name, depth)
+        }
+        schedulerDirClose(handle)
+    }
+}
+
+fn visitScope(relative *const u8, name *const u8, depth u32) void {
+    const parentSize = terminatedLength(relative)
+    const nameSize = terminatedLength(name)
+    if parentSize + nameSize + 1 > 1023 return
+    // SAFETY: path and full are owned until recursion returns or the class write completes.
+    unsafe {
+        const path = schedulerJoinPath(relative, cString("/"), name)
+        const full = cgroupPath(path)
+        const directory = schedulerIsDir(full) != 0
+        schedulerRelease(full)
+        if directory {
+            if equals(span(name, nameSize), cString("init"), 4) {
+                markInitScope(path, parentSize + nameSize + 1)
+            } else {
+                markShells(path, depth - 1)
+            }
+        }
+        schedulerRelease(path)
+    }
+}
+
+fn markInitScope(path *const u8, size usize) void {
+    // SAFETY: path is a live terminated path of the stated size.
+    unsafe {
+        if schedulerScopeMarked(path) == 0 && SetClass(cString("background"), 10, path, size) {
+            schedulerScopeRemember(path)
+        }
+    }
+}

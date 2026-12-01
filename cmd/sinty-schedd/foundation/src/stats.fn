@@ -1,0 +1,70 @@
+package sinty.scheduler
+
+extern c fn schedulerStatLookup(
+    totals *void,
+    key *const u8
+) i64 as sinty_scheduler_stat_lookup
+extern c fn schedulerStatRecord(
+    totals *void,
+    key *u8,
+    value i64
+) void as sinty_scheduler_stat_record
+
+extern c fn ReadStats(totals *void) void as sinty_scheduler_read_stats {
+    // SAFETY: the caller keeps the totals table live throughout collection.
+    unsafe {
+        if SchedulerNative() {
+            collectStats(totals, cString("/sys/kernel/sinty_scheduler/stats"))
+            return
+        }
+        const handle = schedulerDirOpen(cString("/sys/block"))
+        if isNull(handle) return
+        while true {
+            const disk = schedulerDirNext(handle)
+            if isNull(disk) break
+            if !EligibleDisk(disk, terminatedLength(disk)) continue
+            const path = schedulerQueuePath(disk, cString("iosched/stats"))
+            collectStats(totals, path)
+            schedulerRelease(path)
+        }
+        schedulerDirClose(handle)
+    }
+}
+
+fn collectStats(totals *void, path *const u8) void {
+    // SAFETY: the lines borrow the file buffer only until it is released.
+    unsafe {
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        if schedulerReadFile(path, &file) == 0 return
+        const data = span(file.Data, boundedLength(file.Count, 2048))
+        var lines = LineReader {}
+        while lines.Offset < data.Count {
+            addStat(totals, nextLine(data, &lines))
+        }
+        schedulerRelease(file.Data)
+    }
+}
+
+fn addStat(totals *void, line ByteSpan) void {
+    const split = findByte(line, 32, 0)
+    if split >= line.Count || split >= 64 return
+    const name = subspan(line, 0, split)
+    match signedDecimal(subspan(line, split + 1, line.Count)) {
+        None: {}
+        Some(value): { mergeStat(totals, name, value) }
+    }
+}
+
+fn mergeStat(totals *void, name ByteSpan, value i64) void {
+    // SAFETY: the table takes ownership of the terminated name.
+    unsafe {
+        const key = copyTerminated(name)
+        const old = schedulerStatLookup(totals, key)
+        const merged = if endsWith(name, cString("_p99_us"), 7) {
+            value if value > old else old
+        } else {
+            old + value
+        }
+        schedulerStatRecord(totals, key, merged)
+    }
+}

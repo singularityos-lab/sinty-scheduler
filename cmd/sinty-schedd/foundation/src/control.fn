@@ -1,0 +1,211 @@
+package sinty.scheduler
+
+struct SchedulerRuntime {
+    Enabled bool
+    ScanSource u32
+}
+
+extern c fn schedulerRuntime() *SchedulerRuntime as sinty_scheduler_runtime
+extern c fn schedulerExists(path *const u8) i32 as sinty_scheduler_exists
+extern c fn schedulerModulesPath() *u8 as sinty_scheduler_modules_path
+extern c fn schedulerModprobe(remove bool) bool as sinty_scheduler_modprobe
+extern c fn schedulerScanStart() u32 as sinty_scheduler_scan_start
+extern c fn schedulerScanStop(source u32) void as sinty_scheduler_scan_stop
+extern c fn schedulerScopesClear() void as sinty_scheduler_scopes_clear
+extern c fn schedulerPersist(
+    path *const u8,
+    text *const u8,
+    count usize
+) void as sinty_scheduler_persist
+
+extern c fn SchedulerEnabled() bool as sinty_scheduler_enabled {
+    // SAFETY: the process owns one runtime record on the main event-loop thread.
+    unsafe {
+        const runtime = schedulerRuntime()
+        return (*runtime).Enabled
+    }
+}
+
+extern c fn SchedulerLoaded() bool as sinty_scheduler_loaded {
+    // SAFETY: the sysfs control path is a static terminated string.
+    unsafe {
+        return schedulerExists(cString("/sys/kernel/sinty_scheduler/classes")) != 0
+    }
+}
+
+extern c fn SchedulerNative() bool as sinty_scheduler_native {
+    // SAFETY: the native control path is a static terminated string.
+    unsafe {
+        return schedulerExists(cString("/sys/kernel/sinty_scheduler/enable")) != 0
+    }
+}
+
+extern c fn SchedulerInstalled() bool as sinty_scheduler_installed {
+    if SchedulerNative() return true
+    // SAFETY: the allocated pathname and file bytes are each released after use.
+    unsafe {
+        const path = schedulerModulesPath()
+        if isNull(path) return false
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        const read = schedulerReadFile(path, &file)
+        schedulerRelease(path)
+        if read == 0 return false
+        const installed = ListsModule(file.Data, file.Count)
+        schedulerRelease(file.Data)
+        return installed
+    }
+}
+
+extern c fn SchedulerScan() void as sinty_scheduler_scan {
+    Attach()
+    ScanScopes()
+}
+
+extern c fn SchedulerRestore() bool as sinty_scheduler_restore {
+    // SAFETY: the runtime is live on the main thread and state data is owned until release.
+    unsafe {
+        const runtime = schedulerRuntime()
+        var state = *runtime
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        const path = cString("/var/lib/sinty-scheduler/state")
+        if schedulerReadFile(path, &file) != 0 {
+            state.Enabled = ParseEnabled(file.Data, boundedLength(file.Count, 64))
+            schedulerRelease(file.Data)
+        }
+        var restored = true
+        if state.Enabled {
+            restored = applyEnabled(&state)
+        }
+        *runtime = state
+        return restored
+    }
+}
+
+extern c fn SchedulerChangeEnabled(enabled bool) bool as sinty_scheduler_change_enabled {
+    // SAFETY: the runtime is live on the main thread and no nested dispatch observes the update.
+    unsafe {
+        const runtime = schedulerRuntime()
+        var state = *runtime
+        const before = state.Enabled
+        state.Enabled = enabled
+        if !applyEnabled(&state) {
+            state.Enabled = before
+            discard applyEnabled(&state)
+            *runtime = state
+            return false
+        }
+        *runtime = state
+    }
+    saveEnabled(enabled)
+    true
+}
+
+fn applyEnabled(&state SchedulerRuntime) bool {
+    if state.Enabled {
+        if !enableScheduler() return false
+        if state.ScanSource == 0 {
+            state.ScanSource = schedulerScanStart()
+        }
+        return true
+    }
+
+    if state.ScanSource != 0 {
+        schedulerScanStop(state.ScanSource)
+        state.ScanSource = 0
+    }
+    disableScheduler()
+    true
+}
+
+fn enableScheduler() bool {
+    if SchedulerNative() {
+        // SAFETY: both the kernel path and its value have static storage.
+        unsafe {
+            const path = cString("/sys/kernel/sinty_scheduler/enable")
+            return schedulerWriteFile(path, cString("1"), 1) != 0
+        }
+    }
+    if !SchedulerLoaded() && !schedulerModprobe(false) return false
+    Attach()
+    true
+}
+
+fn disableScheduler() void {
+    schedulerScopesClear()
+    // SAFETY: the paths and the fixed control values have static storage.
+    unsafe {
+        const classes = cString("/sys/kernel/sinty_scheduler/classes")
+        if SchedulerNative() {
+            const path = cString("/sys/kernel/sinty_scheduler/enable")
+            discard schedulerWriteFile(path, cString("0"), 1)
+            discard schedulerWriteFile(classes, cString("clear"), 5)
+            return
+        }
+        if SchedulerLoaded() {
+            Detach()
+            discard schedulerWriteFile(classes, cString("clear"), 5)
+            discard schedulerModprobe(true)
+        }
+    }
+}
+
+fn saveEnabled(enabled bool) void {
+    // SAFETY: the eleven-byte buffer includes the serialized value and its terminator.
+    unsafe {
+        const bytes = schedulerBuffer(11)
+        const count = SerializeEnabled(enabled, bytes, 11)
+        const path = cString("/var/lib/sinty-scheduler/state")
+        schedulerPersist(path, bytes, count)
+        schedulerRelease(bytes)
+    }
+}
+
+extern c fn SchedulerClassify(
+    uid u32,
+    kind *const u8,
+    kindSize usize,
+    path *const u8,
+    pathSize usize
+) bool as sinty_scheduler_classify {
+    // SAFETY: path and kind are live C buffers of the lengths passed by the caller.
+    unsafe {
+        if !PathAllowed(uid, path, pathSize) || !ValidClass(kind, kindSize) return false
+        if isFsyncHeavy(path, pathSize) {
+            writeFsyncClass(kind, kindSize, path, pathSize)
+        } else {
+            discard SetClass(kind, kindSize, path, pathSize)
+        }
+    }
+    true
+}
+
+fn isFsyncHeavy(path *const u8, size usize) bool {
+    // SAFETY: both configured list paths are static terminated strings.
+    unsafe {
+        return checkFsyncList(cString("/usr/share/sinty-scheduler/fsync-heavy.conf"), path, size) ||
+            checkFsyncList(cString("/etc/sinty-scheduler/fsync-heavy.conf"), path, size)
+    }
+}
+
+fn checkFsyncList(list *const u8, path *const u8, size usize) bool {
+    // SAFETY: list is terminated and file data is used only before releasing it.
+    unsafe {
+        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
+        if schedulerReadFile(list, &file) == 0 return false
+        const matched = FsyncHeavy(file.Data, boundedLength(file.Count, 16384), path, size)
+        schedulerRelease(file.Data)
+        return matched
+    }
+}
+
+fn writeFsyncClass(kind *const u8, kindSize usize, path *const u8, pathSize usize) void {
+    // SAFETY: the allocated buffer covers the kind and six-byte suffix.
+    unsafe {
+        const count = kindSize + 6
+        const buffer = schedulerBuffer(count)
+        copyClassBytes(buffer, kind, kindSize)
+        copyClassBytes(buffer + kindSize, cString(",fsync"), 6)
+        discard SetClass(buffer, count, path, pathSize)
+        schedulerRelease(buffer)
+    }
+}

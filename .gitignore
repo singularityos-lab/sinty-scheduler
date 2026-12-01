@@ -1,5 +1,4 @@
-zig-out/
-.zig-cache/
+build/
 kmod/*.ko
 kmod/*.o
 kmod/*.mod

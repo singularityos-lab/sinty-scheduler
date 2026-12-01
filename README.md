@@ -52,11 +52,11 @@ to `background` even while they are in focus. In the cgroup table such an entry 
 
 ## Build
 
-Requires Zig 0.16 and GLib. The module builds against the kernel tree of the target.
+Requires the Foundation SDK (1.0.1 or later), a C compiler, pkg-config, and GLib. The module builds against the kernel tree of the target.
 
 ```sh
-zig build
-zig build test
+make
+make test
 make -C kmod KDIR=/path/to/linux
 tests/gate.sh <bzImage> <sinty_scheduler.ko> <work dir>
 ```
