@@ -1,5 +1,8 @@
 package sinty.scheduler
 
+import std.format
+import std.io
+
 struct CareSpace {
     Blocks u64
     Available u64
@@ -11,13 +14,15 @@ struct NvmePages {
     Health *u8
 }
 
-extern c fn schedulerAttrPath(
-    base *const u8,
+extern c fn hostSleep(microseconds usize) void as g_usleep
+extern c fn hostNow() i64 as g_get_real_time
+extern c fn startThread(
     name *const u8,
-    fileName *const u8
-) *u8 as sinty_scheduler_attr_path
-extern c fn schedulerSleep(seconds u32) void as sinty_scheduler_sleep
-extern c fn schedulerNow() i64 as sinty_scheduler_now
+    run extern c fn(*void) *void,
+    data *void
+) *void as g_thread_new
+extern c fn releaseThread(thread *void) void as g_thread_unref
+
 extern c fn schedulerSpace(path *const u8, &space CareSpace) bool as sinty_scheduler_space
 extern c fn schedulerTrimOpen(path *const u8) i32 as sinty_scheduler_trim_open
 extern c fn schedulerClose(fd i32) void as sinty_scheduler_close
@@ -27,16 +32,114 @@ extern c fn schedulerTrimChunk(
     length u64,
     minimum u64
 ) bool as sinty_scheduler_trim_chunk
-extern c fn schedulerNvmePages(path *const u8, &pages NvmePages) bool as sinty_scheduler_nvme_pages
-extern c fn schedulerNvmeRelease(&pages NvmePages) void as sinty_scheduler_nvme_release
-extern c fn schedulerSaveNvme(
-    path *const u8,
-    data *const u8,
-    count usize
-) void as sinty_scheduler_save_nvme
-extern c fn schedulerTrimWarning(offset u64) void as sinty_scheduler_trim_warning
-extern c fn schedulerF2fsWarning(attr *const u8) void as sinty_scheduler_f2fs_warning
-extern c fn schedulerCareStatus(collecting bool, free u64) void as sinty_scheduler_care_status
+struct AlignedPage {
+    Data *u8
+}
+
+extern c fn openNvme(path *const u8) i32 as sinty_scheduler_nvme_open
+extern c fn nvmeCommand(
+    fd i32,
+    opcode u8,
+    nsid u32,
+    cdw10 u32,
+    output *u8,
+    length u32,
+    timeoutMs u32
+) bool as sinty_scheduler_nvme_command
+extern c fn alignPage(&page AlignedPage, alignment usize, count usize) i32 as posix_memalign
+extern c fn freePage(page *void) void as free
+
+fn schedulerNvmePages(path *const u8, &pages NvmePages) bool {
+    // SAFETY: the controller is opened by path, and both buffers cover the ioctl lengths.
+    unsafe {
+        const fd = openNvme(path)
+        if fd < 0 return false
+        var identify = AlignedPage { Data = null<*u8>() }
+        var health = AlignedPage { Data = null<*u8>() }
+        const ok = alignPage(&identify, 4096, 4096) == 0 &&
+            alignPage(&health, 4096, 512) == 0 &&
+            fetchNvmePages(fd, identify.Data, health.Data)
+        schedulerClose(fd)
+        if !ok {
+            freePage(identify.Data)
+            freePage(health.Data)
+            return false
+        }
+        pages.Identify = identify.Data
+        pages.Health = health.Data
+    }
+    true
+}
+
+fn fetchNvmePages(fd i32, identify *u8, health *u8) bool {
+    // SAFETY: the caller keeps the two aligned output buffers live for each command.
+    unsafe {
+        if !nvmeCommand(fd, 6, 0, 1, identify, 4096, 5000) return false
+        return nvmeCommand(fd, 2, 4294967295, (127 << 16) | 2, health, 512, 5000)
+    }
+}
+
+fn schedulerNvmeRelease(&pages NvmePages) void {
+    // SAFETY: both buffers were allocated by posix_memalign for this request.
+    unsafe {
+        freePage(pages.Identify)
+        freePage(pages.Health)
+    }
+}
+
+fn schedulerAttrPath(base *const u8, name *const u8, fileName *const u8) *u8 {
+    // SAFETY: the path separator is a process-lifetime literal.
+    unsafe {
+        return concatPath(base, name, cString("/"), fileName)
+    }
+}
+
+fn schedulerSleep(seconds u32) void {
+    hostSleep(usize.From(seconds) * 1000000)
+}
+
+fn schedulerNow() i64 {
+    hostNow() / 1000000
+}
+
+fn schedulerSaveNvme(path *const u8, data *const u8, count usize) void {
+    // SAFETY: the directory name is a process-lifetime literal.
+    unsafe {
+        discard makeParents(cString("/run/sinty-scheduler"), 493)
+    }
+    discard writeContents(path, data, count, 1)
+}
+
+fn schedulerTrimWarning(offset u64) void {
+    discard io.WriteStderrText("warning: trim stopped at " + format.U64(offset) + "\n")
+}
+
+fn schedulerF2fsWarning(attr *const u8) void {
+    discard io.WriteStderrText("warning: f2fs " + terminatedText(attr) + ": write refused\n")
+}
+
+fn schedulerCareStatus(collecting bool, free u64) void {
+    const flag = "on" if collecting else "off"
+    const message = "info: f2fs collection " + flag + ", " + format.U64(free) + " free segments\n"
+    discard io.WriteStderrText(message)
+}
+
+extern c fn CareThread(data *void) *void as sinty_scheduler_care_thread {
+    discard data
+    CareLoop()
+    // SAFETY: the thread callback returns no result.
+    unsafe {
+        return null<*void>()
+    }
+}
+
+extern c fn StartCare() void as sinty_scheduler_start_care {
+    // SAFETY: both the thread name and callback outlive the new thread.
+    unsafe {
+        const thread = startThread(cString("disk-care"), CareThread, null<*void>())
+        releaseThread(thread)
+    }
+}
 
 extern c fn CareLoop() void as sinty_scheduler_care_loop {
     schedulerSleep(60)

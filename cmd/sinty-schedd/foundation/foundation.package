@@ -7,9 +7,7 @@ source src
 native_library c
 native_name sinty_scheduler
 foreign c sinty_scheduler_native 0.1.0 path native abi c/v1
-native_source native/number.c
 native_source native/devices.c
 native_source native/control.c
 native_source native/maintenance.c
 native_source native/stats.c
-native_source native/bus.c

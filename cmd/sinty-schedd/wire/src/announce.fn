@@ -1,0 +1,171 @@
+package sinty.schedulerwire
+
+import busservice
+import dbus
+import std.collections
+import std.format
+import std.fs
+import std.text
+
+extern c fn lowerThread(thread u32) void as sinty_scheduler_lower_thread
+
+struct AnnouncedProcess {
+    Sender String
+    Pid u32
+    Threads own collections.Queue<u32>
+}
+
+struct Announcements {
+    Processes own collections.Queue<own AnnouncedProcess>
+    Threads i64 = 0
+
+    fn Remove(&self, sender String) void {
+        var count = self.Processes.Len()
+        while count > 0 {
+            count -= 1
+            match self.Processes.Dequeue() {
+                None: { return }
+                Some(process): {
+                    if process.Sender == sender {
+                        self.Threads -= i64.From(process.Threads.Len())
+                        return
+                    }
+                    self.Processes.Enqueue($process)
+                }
+            }
+        }
+    }
+
+    fn Add(&self, sender String, pid u32, $threads own collections.Queue<u32>) void {
+        self.Remove(sender)
+        const count = threads.Len()
+        if count == 0 return
+        self.Processes.Enqueue(own AnnouncedProcess {
+            Sender = text.Copy(sender)
+            Pid = pid
+            Threads = threads
+        })
+        self.Threads += i64.From(count)
+    }
+
+    fn Write(&self, &out dbus.Encoder) void {
+        var left = self.Processes.Len()
+        while left > 0 {
+            left -= 1
+            match self.Processes.Dequeue() {
+                None: { return }
+                Some(process): {
+                    var entry = process
+                    writeProcess(&out, &entry)
+                    self.Processes.Enqueue($entry)
+                }
+            }
+        }
+    }
+}
+
+fn writeProcess(&out dbus.Encoder, &process AnnouncedProcess) void {
+    out.BeginStruct()
+    out.Uint32(process.Pid)
+    const list = out.BeginArray(4)
+    var left = process.Threads.Len()
+    while left > 0 {
+        left -= 1
+        match process.Threads.Dequeue() {
+            None: { break }
+            Some(tid): {
+                out.Uint32(tid)
+                process.Threads.Enqueue(tid)
+            }
+        }
+    }
+    out.EndArray(list)
+}
+
+fn ownedThread(pid u32, tid u32) bool {
+    const path = "/proc/" + format.U32(pid) + "/task/" + format.U32(tid)
+    const exists = fs.IsDirectory(path) else { return false }
+    exists
+}
+
+fn readThreads(
+    call dbus.Message,
+    pid u32
+) Option<own collections.Queue<u32>> {
+    const arguments = call.Arguments()
+    var reader = match arguments {
+        None: { return .None }
+        Some(value): value
+    }
+    const end = reader.BeginArray(4)
+    var threads = collections.NewQueue<u32>()
+    while reader.More(end) {
+        const tid = reader.Uint32()
+        if !ownedThread(pid, tid) continue
+        threads.Enqueue(tid)
+    }
+    if reader.Failed() || reader.Position() != end || reader.Remaining() != 0 return .None
+    .Some($threads)
+}
+
+fn lowerThreads(&threads collections.Queue<u32>) void {
+    if !schedulerEnabled() return
+    var count = threads.Len()
+    while count > 0 {
+        count -= 1
+        match threads.Dequeue() {
+            None: { return }
+            Some(tid): {
+                lowerThread(tid)
+                threads.Enqueue(tid)
+            }
+        }
+    }
+}
+
+fn announce(&bus busservice.Bus, &state Announcements, call dbus.Message) own dbus.Message {
+    if call.Signature != "au" return busservice.InvalidArguments(call)
+    const pid = bus.ConnectionProcess(call.Sender) else {
+        return busservice.Failed(call, "Unable to identify the calling process.")
+    }
+    match readThreads(call, pid) {
+        None: busservice.InvalidArguments(call)
+        Some(threads): {
+            var accepted = threads
+            lowerThreads(&accepted)
+            state.Add(call.Sender, pid, $accepted)
+            dbus.NewReturn(call)
+        }
+    }
+}
+
+fn backgroundReply(&state Announcements, call dbus.Message) own dbus.Message {
+    const created = dbus.NewEncoder()
+    var out = match created {
+        None: { return busservice.Failed(call, "Unable to allocate process list.") }
+        Some(value): value
+    }
+    const entries = out.BeginArray(8)
+    state.Write(&out)
+    out.EndArray(entries)
+    var reply = dbus.NewReturn(call)
+    discard reply.SetArguments("a{uau}", $out)
+    reply
+}
+
+fn ownerChanged(&state Announcements, signal dbus.Message) void {
+    if signal.Sender != "org.freedesktop.DBus" || signal.Interface != "org.freedesktop.DBus" return
+    if signal.Path != "/org/freedesktop/DBus" || signal.Member != "NameOwnerChanged" return
+    if signal.Signature != "sss" return
+    const arguments = signal.Arguments()
+    var reader = match arguments {
+        None: { return }
+        Some(value): value
+    }
+    const name = reader.String()
+    discard reader.String()
+    const owner = reader.String()
+    if !reader.Failed() && owner == "" {
+        state.Remove(name)
+    }
+}

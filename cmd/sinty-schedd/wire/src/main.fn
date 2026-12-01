@@ -1,0 +1,189 @@
+package sinty.schedulerwire
+
+import busservice
+import dbus
+import linux
+import std.collections
+import std.fs
+import std.io
+import texts
+
+extern c fn schedulerInstalled() bool as sinty_scheduler_installed
+extern c fn schedulerEnabled() bool as sinty_scheduler_enabled
+extern c fn schedulerLoaded() bool as sinty_scheduler_loaded
+extern c fn schedulerRestore() bool as sinty_scheduler_restore
+extern c fn schedulerLimitsInit() void as sinty_scheduler_limits_init
+extern c fn schedulerStartCare() void as sinty_scheduler_start_care
+extern c fn schedulerScan() void as sinty_scheduler_scan
+
+fn schedulerObject() busservice.Object {
+    busservice.Object {
+        Path = "/dev/sinty/Scheduler"
+        Interface = "dev.sinty.Scheduler1"
+        Methods = "SetEnabled SetClasses GetStats Announce GetBackground"
+    }
+}
+
+fn describeScheduler(object busservice.Object) String {
+    var schema = busservice.NewIntrospection(object.Path)
+    schema.Properties()
+    schema.Introspectable()
+    schema.Peer()
+    schema.Interface(object.Interface)
+    schema.Method("SetEnabled")
+    schema.In("enabled", "b")
+    schema.Method("SetClasses")
+    schema.In("classes", "a{ss}")
+    schema.Method("GetStats")
+    schema.Out("stats", "a{sx}")
+    schema.Method("Announce")
+    schema.In("threads", "au")
+    schema.Method("GetBackground")
+    schema.Out("processes", "a{uau}")
+    schema.Property("Installed", "b", "read")
+    schema.Property("Enabled", "b", "read")
+    schema.Text()
+}
+
+fn schedulerProperties() busservice.Values {
+    var values = busservice.NoValues()
+    values.Flag("Installed", schedulerInstalled())
+    values.Flag("Enabled", schedulerEnabled() && schedulerLoaded())
+    values
+}
+
+fn machineID() String {
+    const configured = fs.ReadTextSync("/var/lib/dbus/machine-id", 128) else {
+        const system = fs.ReadTextSync("/etc/machine-id", 128) else { return "" }
+        return texts.TrimSpace(system)
+    }
+    texts.TrimSpace(configured)
+}
+
+fn wireReply(
+    &bus busservice.Bus,
+    &state Announcements,
+    object busservice.Object,
+    description String,
+    id String,
+    call dbus.Message
+) own dbus.Message {
+    match object.Route(call) {
+        Peer: busservice.PeerReply(call, id)
+        Introspect: object.Described(call, description)
+        Properties: object.ReadOnly(call, schedulerProperties())
+        Method: schedulerMethod(&bus, &state, call)
+        NoMethod: busservice.UnknownMethod(call)
+        NoInterface: busservice.UnknownInterface(call)
+    }
+}
+
+fn handleCall(
+    &bus busservice.Bus,
+    &state Announcements,
+    &pending collections.Queue<own Authorization>,
+    object busservice.Object,
+    description String,
+    id String,
+    call dbus.Message
+) void {
+    const method = match object.Route(call) {
+        Method: true
+        _: false
+    }
+    if method && call.Member == "SetEnabled" {
+        match requestEnable(&bus, &pending, object, call) {
+            None: {}
+            Some(reply): { bus.Answer(call, $reply) }
+        }
+        return
+    }
+    if method && call.Member == "SetClasses" {
+        bus.Answer(call, classesReply(&bus, call))
+        return
+    }
+    bus.Answer(call, wireReply(&bus, &state, object, description, id, call))
+}
+
+fn handleMessage(
+    &bus busservice.Bus,
+    &state Announcements,
+    &pending collections.Queue<own Authorization>,
+    object busservice.Object,
+    description String,
+    id String,
+    message dbus.Message
+) void {
+    if message.IsCall() {
+        handleCall(&bus, &state, &pending, object, description, id, message)
+        return
+    }
+    if message.IsSignal() {
+        ownerChanged(&state, message)
+        return
+    }
+    if message.IsReturn() || message.IsFailure() {
+        finishAuthorization(&bus, &pending, object, message)
+    }
+}
+
+struct ScanTimer {
+    Deadline u64 = 0
+}
+
+fn scanWhenDue(&scan ScanTimer) i64 {
+    if !schedulerEnabled() {
+        scan.Deadline = 0
+        return -1
+    }
+    const now = linux.MonotonicMicroseconds()
+    if scan.Deadline == 0 {
+        scan.Deadline = now + 2000000
+    }
+    if scan.Deadline <= now {
+        schedulerScan()
+        scan.Deadline = now + 2000000
+    }
+    const wait = i64.From((scan.Deadline - now + 999) / 1000) else { return 2000 }
+    wait
+}
+
+fn main() i32 {
+    schedulerLimitsInit()
+    if !schedulerRestore() {
+        discard io.WriteStderrText("warning: could not restore scheduler state\n")
+    }
+    const started = busservice.StartService("dev.sinty.Scheduler")
+    var bus = match started {
+        Ok(value): value
+        Err(error): {
+            discard error
+            return 1
+        }
+    }
+    const object = schedulerObject()
+    const description = describeScheduler(object)
+    const id = machineID()
+    if !bus.Subscribe("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'") {
+        return 1
+    }
+    var state = Announcements { Processes = collections.NewQueue<own AnnouncedProcess>() }
+    var pending = collections.NewQueue<own Authorization>()
+    var scan = ScanTimer {}
+    schedulerStartCare()
+    while true {
+        var wait = scanWhenDue(&scan)
+        if !pending.IsEmpty() && (wait < 0 || wait > 250) {
+            wait = 250
+        }
+        const ready = bus.Idle(wait)
+        if ready.Ended return 0
+        if !pending.IsEmpty() {
+            expireAuthorization(&bus, &pending)
+        }
+        if !ready.Arrived continue
+        const message = bus.Next() else { return 1 }
+        handleMessage(&bus, &state, &pending, object, description, id, message)
+    }
+    0
+}

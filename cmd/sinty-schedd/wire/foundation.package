@@ -1,0 +1,9 @@
+format foundation.package/v1
+name sinty.schedulerwire
+version 0.1.0
+language 1
+fcs standard
+source src
+dependency busservice 0.1.17 registry foundation
+dependency dbus 0.1.4 registry foundation
+dependency linux 0.1.45 registry foundation

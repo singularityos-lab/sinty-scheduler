@@ -52,7 +52,8 @@ to `background` even while they are in focus. In the cgroup table such an entry 
 
 ## Build
 
-Requires the Foundation SDK (1.0.1 or later), a C compiler, pkg-config, and GLib. The module builds against the kernel tree of the target.
+Requires the Foundation SDK (1.0.1 or later), Foundation Build, a C compiler,
+pkg-config, and GLib. The module builds against the kernel tree of the target.
 
 ```sh
 make

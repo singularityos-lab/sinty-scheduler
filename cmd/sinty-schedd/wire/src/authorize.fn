@@ -1,0 +1,197 @@
+package sinty.schedulerwire
+
+import busservice
+import dbus
+import linux
+import std.collections
+import std.fs
+import std.text
+
+extern c fn schedulerChangeEnabled(enabled bool) bool as sinty_scheduler_change_enabled
+extern c fn localUser(uid u32) bool as sinty_scheduler_local_user
+
+struct Authorization {
+    Serial u32
+    Deadline u64
+    Owner String
+    Call own dbus.Message
+}
+
+fn denied(call dbus.Message) own dbus.Message {
+    dbus.NewFailure(call, "dev.sinty.Scheduler1.Error.NotAuthorized", "Not authorized.")
+}
+
+fn enableReply(&bus busservice.Bus, object busservice.Object, call dbus.Message) own dbus.Message {
+    const arguments = call.Arguments()
+    var reader = match arguments {
+        None: { return busservice.InvalidArguments(call) }
+        Some(value): value
+    }
+    const enabled = reader.Bool()
+    if reader.Failed() || reader.Remaining() != 0 return busservice.InvalidArguments(call)
+    if !schedulerChangeEnabled(enabled) {
+        return dbus.NewFailure(
+            call,
+            "dev.sinty.Scheduler1.Error.Failed",
+            "The kernel module could not be loaded."
+        )
+    }
+    var changed = busservice.NoValues()
+    changed.Flag("Enabled", schedulerEnabled())
+    bus.Announce(object.Changed(changed, "Enabled"))
+    dbus.NewReturn(call)
+}
+
+fn checkLocal(&bus busservice.Bus, call dbus.Message) bool {
+    const uid = bus.ConnectionUser(call.Sender) else { return false }
+    localUser(uid)
+}
+
+fn sessionTracking() bool {
+    const tracked = fs.IsDirectory("/run/systemd/seats") else { return false }
+    tracked
+}
+
+fn missingPolicy(reply dbus.Message) bool {
+    reply.ErrorName == "org.freedesktop.DBus.Error.ServiceUnknown" ||
+        reply.ErrorName == "org.freedesktop.DBus.Error.NameHasNoOwner"
+}
+
+fn polkitOwner(&bus busservice.Bus) Result<Option<String>, busservice.Error> {
+    var call = dbus.NewMethodCall(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner"
+    )
+    const created = dbus.NewEncoder()
+    var out = match created {
+        None: { return .Err(.Invalid) }
+        Some(value): value
+    }
+    out.String("org.freedesktop.PolicyKit1")
+    if !call.SetArguments("s", $out) return .Err(.Invalid)
+    const result = bus.Call($call) else error { return .Err(error) }
+    if missingPolicy(result) return .Ok(.None)
+    ownerName(result)
+}
+
+fn ownerName(result dbus.Message) Result<Option<String>, busservice.Error> {
+    if !result.IsReturn() || result.Signature != "s" return .Err(.Protocol)
+    const arguments = result.Arguments()
+    var reader = match arguments {
+        None: { return .Err(.Protocol) }
+        Some(value): value
+    }
+    const name = reader.String()
+    if reader.Failed() || !text.StartsWith(name, ":") return .Err(.Protocol)
+    .Ok(.Some(name))
+}
+
+fn enableLocally(
+    &bus busservice.Bus,
+    object busservice.Object,
+    call dbus.Message
+) own dbus.Message {
+    if !checkLocal(&bus, call) return denied(call)
+    enableReply(&bus, object, call)
+}
+
+fn requestEnable(
+    &bus busservice.Bus,
+    &pending collections.Queue<own Authorization>,
+    object busservice.Object,
+    call dbus.Message
+) Option<own dbus.Message> {
+    if call.Signature != "b" return .Some(busservice.InvalidArguments(call))
+    const found = polkitOwner(&bus) else { return .Some(denied(call)) }
+    const owner = match found {
+        None: { return .Some(enableLocally(&bus, object, call)) }
+        Some(name): name
+    }
+    const question = busservice.PolkitQuestion(call.Sender, "dev.sinty.scheduler.manage", true)
+    var request = match question {
+        None: { return .Some(denied(call)) }
+        Some(message): message
+    }
+    request.Destination = text.Copy(owner)
+    const copy = call.Copy()
+    const saved = match copy {
+        None: { return .Some(denied(call)) }
+        Some(message): message
+    }
+    const serial = bus.Send($request) else { return .Some(denied(call)) }
+    pending.Enqueue(own Authorization {
+        Serial = serial
+        Deadline = linux.MonotonicMicroseconds() + 120000000
+        Owner = owner
+        Call = saved
+    })
+    .None
+}
+
+fn policyReply(
+    &bus busservice.Bus,
+    object busservice.Object,
+    call dbus.Message,
+    policy dbus.Message
+) own dbus.Message {
+    if missingPolicy(policy) return enableLocally(&bus, object, call)
+    match busservice.PolkitAnswer(policy) {
+        None: denied(call)
+        Some(allowed): {
+            if allowed return enableReply(&bus, object, call)
+            if !sessionTracking() return enableLocally(&bus, object, call)
+            denied(call)
+        }
+    }
+}
+
+fn matchesAuthorization(entry Authorization, reply dbus.Message) bool {
+    if entry.Serial != reply.ReplySerial return false
+    if reply.Sender == entry.Owner return true
+    reply.IsFailure() && reply.Sender == "org.freedesktop.DBus"
+}
+
+fn finishAuthorization(
+    &bus busservice.Bus,
+    &pending collections.Queue<own Authorization>,
+    object busservice.Object,
+    reply dbus.Message
+) void {
+    var count = pending.Len()
+    while count > 0 {
+        count -= 1
+        match pending.Dequeue() {
+            None: { return }
+            Some(entry): {
+                if matchesAuthorization(entry, reply) {
+                    bus.Answer(entry.Call, policyReply(&bus, object, entry.Call, reply))
+                    return
+                }
+                pending.Enqueue($entry)
+            }
+        }
+    }
+}
+
+fn expireAuthorization(
+    &bus busservice.Bus,
+    &pending collections.Queue<own Authorization>
+) void {
+    const now = linux.MonotonicMicroseconds()
+    var count = pending.Len()
+    while count > 0 {
+        count -= 1
+        match pending.Dequeue() {
+            None: { return }
+            Some(entry): {
+                if entry.Deadline <= now {
+                    bus.Answer(entry.Call, denied(entry.Call))
+                } else {
+                    pending.Enqueue($entry)
+                }
+            }
+        }
+    }
+}

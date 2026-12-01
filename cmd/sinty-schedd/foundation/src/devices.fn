@@ -1,35 +1,90 @@
 package sinty.scheduler
 
+import std.io
+
 struct SchedulerFile {
     Data *u8
     Count usize
 }
 
-extern c fn schedulerDirOpen(path *const u8) *void as sinty_scheduler_dir_open
-extern c fn schedulerDirClose(handle *void) void as sinty_scheduler_dir_close
-extern c fn schedulerDirNext(handle *void) *const u8 as sinty_scheduler_dir_next
-extern c fn schedulerReadFile(
+struct FileData {
+    Data *u8
+}
+
+struct FileCount {
+    Count usize
+}
+
+extern c fn openDir(path *const u8, flags u32, failure *void) *void as g_dir_open
+extern c fn schedulerDirClose(handle *void) void as g_dir_close
+extern c fn schedulerDirNext(handle *void) *const u8 as g_dir_read_name
+extern c fn readFile(
     path *const u8,
-    &file SchedulerFile
-) i32 as sinty_scheduler_read_file
+    &data FileData,
+    &count FileCount,
+    failure *void
+) i32 as g_file_get_contents
 extern c fn schedulerWriteFile(
     path *const u8,
     text *const u8,
     count usize
 ) i32 as sinty_scheduler_write_file
-extern c fn schedulerQueuePath(
-    disk *const u8,
-    property *const u8
-) *u8 as sinty_scheduler_queue_path
-extern c fn schedulerLimitLookup(disk *const u8) *const u8 as sinty_scheduler_limit_lookup
-extern c fn schedulerLimitRemember(
-    disk *const u8,
-    text *const u8,
-    count usize
-) void as sinty_scheduler_limit_remember
-extern c fn schedulerLimitForget(disk *const u8) void as sinty_scheduler_limit_forget
-extern c fn schedulerRelease(value *void) void as sinty_scheduler_release
-extern c fn schedulerWarnQueue(disk *const u8) void as sinty_scheduler_warn_queue
+extern c fn mallocBuffer(count usize) *u8 as g_malloc
+extern c fn freeValue(value *void) void as g_free
+extern c fn fileTest(path *const u8, flags i32) i32 as g_file_test
+
+fn schedulerDirOpen(path *const u8) *void {
+    // SAFETY: path is terminated and the optional error pointer is omitted.
+    unsafe {
+        return openDir(path, 0, null<*void>())
+    }
+}
+
+fn schedulerReadFile(path *const u8, &file SchedulerFile) i32 {
+    // SAFETY: GLib fills both output records and owns the returned allocation.
+    unsafe {
+        var data = FileData { Data = null<*u8>() }
+        var count = FileCount { Count = 0 }
+        if readFile(path, &data, &count, null<*void>()) == 0 return 0
+        file.Data = data.Data
+        file.Count = count.Count
+    }
+    1
+}
+
+extern c fn Buffer(count usize) *u8 as sinty_scheduler_buffer {
+    mallocBuffer(count)
+}
+
+extern c fn Release(value *void) void as sinty_scheduler_release {
+    // SAFETY: value is a GLib allocation transferred by the caller.
+    unsafe {
+        freeValue(value)
+    }
+}
+
+fn schedulerBuffer(count usize) *u8 {
+    mallocBuffer(count)
+}
+
+fn schedulerRelease(value *void) void {
+    // SAFETY: the caller owns this allocation.
+    unsafe {
+        freeValue(value)
+    }
+}
+
+fn schedulerQueuePath(disk *const u8, property *const u8) *u8 {
+    // SAFETY: the fixed path segments are terminated static strings.
+    unsafe {
+        return concatPath(cString("/sys/block/"), disk, cString("/queue/"), property)
+    }
+}
+
+fn schedulerWarnQueue(disk *const u8) void {
+    discard io.WriteStderrText("warning: sinty-schedd: " + terminatedText(disk) +
+        " refused the scheduler\n")
+}
 
 extern c fn Attach() void as sinty_scheduler_attach {
     changeQueues(true)
@@ -167,15 +222,37 @@ fn detachQueue(disk *const u8) void {
     }
 }
 
-extern c fn schedulerJoinPath(
-    first *const u8,
-    second *const u8,
-    third *const u8
-) *u8 as sinty_scheduler_join_path
-extern c fn schedulerIsDir(path *const u8) i32 as sinty_scheduler_is_dir
-extern c fn schedulerBuffer(count usize) *u8 as sinty_scheduler_buffer
-extern c fn schedulerScopeMarked(path *const u8) i32 as sinty_scheduler_scope_marked
-extern c fn schedulerScopeRemember(path *const u8) void as sinty_scheduler_scope_remember
+fn schedulerJoinPath(a *const u8, b *const u8, c *const u8) *u8 {
+    // SAFETY: the empty suffix is a terminated static string.
+    unsafe {
+        return concatPath(a, b, c, cString(""))
+    }
+}
+
+fn concatPath(a *const u8, b *const u8, c *const u8, d *const u8) *u8 {
+    const first = terminatedLength(a)
+    const second = terminatedLength(b)
+    const third = terminatedLength(c)
+    const last = terminatedLength(d)
+    const size = first + second + third + last
+    const out = schedulerBuffer(size + 1)
+    // SAFETY: all source lengths are measured and out has room for their bytes and one zero.
+    unsafe {
+        copyClassBytes(out, a, first)
+        copyClassBytes(out + first, b, second)
+        copyClassBytes(out + first + second, c, third)
+        copyClassBytes(out + first + second + third, d, last)
+        *(out + size) = 0
+    }
+    out
+}
+
+fn schedulerIsDir(path *const u8) i32 {
+    // SAFETY: the caller provides a terminated path.
+    unsafe {
+        return fileTest(path, 4)
+    }
+}
 
 extern c fn SetClass(
     kind *const u8,

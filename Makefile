@@ -1,15 +1,18 @@
 FOUNDATION ?= foundationc-selfhost
+FOUNDATION_STAGE0 ?= foundationc
+FOUNDATION_BUILD ?= foundation
 PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr/local
 BUILD_DIR ?= build
 
 daemon = cmd/sinty-schedd
 package = $(daemon)/foundation
+wire = $(daemon)/wire
 archive = $(BUILD_DIR)/libsinty_scheduler.a
 header = $(BUILD_DIR)/sinty_scheduler.h
 runtime_header = $(BUILD_DIR)/foundation/library.h
-gio_cflags = $(shell $(PKG_CONFIG) --cflags gio-2.0)
-gio_libs = $(shell $(PKG_CONFIG) --libs gio-2.0)
+glib_cflags = $(shell $(PKG_CONFIG) --cflags glib-2.0)
+glib_libs = $(shell $(PKG_CONFIG) --libs glib-2.0)
 
 .PHONY: all lint test install clean
 
@@ -25,15 +28,21 @@ $(archive) $(header) $(runtime_header) &: $(package)/foundation.package $(packag
 		SINTY_SCHEDULER_CFLAGS="$(CPPFLAGS) $(CFLAGS)" \
 		sh $(daemon)/build-foundation.sh "$(FOUNDATION)" $(package) $(archive)
 
-$(BUILD_DIR)/sinty-schedd: $(daemon)/main.c $(archive) $(header) $(runtime_header)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -I$(BUILD_DIR) $(LDFLAGS) -o $@ $< $(archive) $(gio_libs) $(LDLIBS)
+$(BUILD_DIR)/sinty-schedd: $(wire)/foundation.package $(wire)/foundation.lock \
+		$(wildcard $(wire)/src/*.fn) $(daemon)/build-wire.sh $(archive)
+	CC="$(CC)" CPPFLAGS="$(CPPFLAGS)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" \
+		LDLIBS="$(LDLIBS)" PKG_CONFIG="$(PKG_CONFIG)" \
+		sh $(daemon)/build-wire.sh "$(FOUNDATION_BUILD)" "$(FOUNDATION_STAGE0)" \
+			$(wire) $(archive) $@
 
 $(BUILD_DIR)/daemon-test: tests/daemon.c $(archive) $(header) $(runtime_header)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(gio_cflags) -I$(BUILD_DIR) $(LDFLAGS) \
-		-o $@ $< $(archive) $(gio_libs) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG $(glib_cflags) -I$(BUILD_DIR) $(LDFLAGS) \
+		-o $@ $< $(archive) $(glib_libs) $(LDLIBS)
 
 lint:
 	"$(FOUNDATION)" lint "$(abspath $(package))"
+	"$(FOUNDATION_BUILD)" check "$(abspath $(wire))" --compiler "$(FOUNDATION_STAGE0)"
+	"$(FOUNDATION_STAGE0)" lint "$(abspath $(wire))"
 
 test: lint $(BUILD_DIR)/daemon-test
 	$(BUILD_DIR)/daemon-test

@@ -151,8 +151,6 @@ extern c fn MainsEntry(
     current
 }
 
-extern c fn parseNumber(data *const u8, size usize) f64 as sinty_scheduler_number
-
 extern c fn FullPressure(data *const u8, size usize) f64 as sinty_scheduler_full_pressure {
     const value = span(data, size)
     const position = findFullPressure(value)
