@@ -42,10 +42,11 @@ to `background` even while they are in focus. In the cgroup table such an entry 
 
 - `kmod/`: the `sinty` blk-mq elevator. Counters and targets live in
   `/sys/block/*/queue/iosched/`, the cgroup table in `/sys/kernel/sinty_scheduler/classes`.
-- `cmd/sinty-schedd`: the system service behind the switch. It loads the module,
+- `sinty-schedd/`: the system service behind the switch. It loads the module,
   attaches it to solid-state disks and marks dsh cgroups as background. Enabling
   requires the `dev.sinty.scheduler.manage` polkit action. Local users may set classes
   only on cgroups in their own slice.
+- `scheduler-core/`: the scheduler policy and Linux integration used by the service.
 - `tests/`: the release check, a VM that writes 5 GB while a probe measures fsync and
   reads with and without the scheduler. With `GATE_ARGS=GATE_CLASSES=1` it instead
   checks which class the flushes of focused, unfocused and fsync-heavy cgroups land in.

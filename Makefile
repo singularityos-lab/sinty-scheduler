@@ -5,9 +5,8 @@ PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr/local
 BUILD_DIR ?= build
 
-daemon = cmd/sinty-schedd
-package = $(daemon)/foundation
-wire = $(daemon)/wire
+package = scheduler-core
+wire = sinty-schedd
 archive = $(BUILD_DIR)/libsinty_scheduler.a
 header = $(BUILD_DIR)/sinty_scheduler.h
 runtime_header = $(BUILD_DIR)/foundation/library.h
@@ -23,16 +22,16 @@ $(BUILD_DIR):
 
 $(archive) $(header) $(runtime_header) &: $(package)/foundation.package $(package)/foundation.lock \
 		$(wildcard $(package)/src/*.fn $(package)/native/*.c) \
-		$(daemon)/build-foundation.sh $(daemon)/foundation-cc.sh | $(BUILD_DIR)
+		$(package)/build-foundation.sh $(package)/foundation-cc.sh | $(BUILD_DIR)
 	FOUNDATION_C_COMPILER="$(CC)" FOUNDATION_ARCHIVER="$(AR)" PKG_CONFIG="$(PKG_CONFIG)" \
 		SINTY_SCHEDULER_CFLAGS="$(CPPFLAGS) $(CFLAGS)" \
-		sh $(daemon)/build-foundation.sh "$(FOUNDATION)" $(package) $(archive)
+		sh $(package)/build-foundation.sh "$(FOUNDATION)" $(package) $(archive)
 
 $(BUILD_DIR)/sinty-schedd: $(wire)/foundation.package $(wire)/foundation.lock \
-		$(wildcard $(wire)/src/*.fn) $(daemon)/build-wire.sh $(archive)
+		$(wildcard $(wire)/src/*.fn) $(wire)/build-wire.sh $(archive)
 	CC="$(CC)" CPPFLAGS="$(CPPFLAGS)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" \
 		LDLIBS="$(LDLIBS)" PKG_CONFIG="$(PKG_CONFIG)" \
-		sh $(daemon)/build-wire.sh "$(FOUNDATION_BUILD)" "$(FOUNDATION_STAGE0)" \
+		sh $(wire)/build-wire.sh "$(FOUNDATION_BUILD)" "$(FOUNDATION_STAGE0)" \
 			$(wire) $(archive) $@
 
 $(BUILD_DIR)/daemon-test: tests/daemon.c $(archive) $(header) $(runtime_header)

@@ -53,7 +53,7 @@ fn schedulerReadFile(path *const u8, &file SchedulerFile) i32 {
 }
 
 extern c fn Buffer(count usize) *u8 as sinty_scheduler_buffer {
-    mallocBuffer(count)
+    schedulerBuffer(count)
 }
 
 extern c fn Release(value *void) void as sinty_scheduler_release {
@@ -64,7 +64,8 @@ extern c fn Release(value *void) void as sinty_scheduler_release {
 }
 
 fn schedulerBuffer(count usize) *u8 {
-    mallocBuffer(count)
+    // SAFETY: g_malloc returns a new allocation the caller releases with g_free.
+    unsafe { return mallocBuffer(count) }
 }
 
 fn schedulerRelease(value *void) void {
