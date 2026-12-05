@@ -12,7 +12,6 @@ if [ -z "$sdk" ]; then
     sdk=$(cd "$(dirname "$compiler_path")/.." && pwd -P)
 fi
 runtime=$sdk/runtime
-cache=${FOUNDATION_PACKAGE_CACHE:-$HOME/.cache/foundation/packages}
 work=$(mktemp -d "$(dirname "$output")/wire.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -29,7 +28,14 @@ done
 
 set -f
 for digest in $(sed -n 's/^package [^ ]* [^ ]* sha256:\([0-9a-f]*\) registry .*/\1/p' "$project/foundation.lock"); do
-    package=$cache/sha256/$digest
+    package=
+    for cache in ${FOUNDATION_PACKAGE_CACHE:-} "$HOME/.cache/foundation/store" "$HOME/.cache/foundation/packages"; do
+        if [ -f "$cache/sha256/$digest/foundation.package" ]; then
+            package=$cache/sha256/$digest
+            break
+        fi
+    done
+    [ -n "$package" ] || { echo "package $digest is not in the cache" >&2; exit 1; }
     for source in $(sed -n 's/^native_source \([^ ]*\)\( target linux\)\{0,1\}$/\1/p' "$package/foundation.package"); do
         set -- "$@" "$package/$source"
     done
