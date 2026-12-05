@@ -6,7 +6,7 @@ package dbus 0.1.5 sha256:4a293f8a0a83c1b7ca9c9552c761ed0262fdcc1f66b1312820505d
 package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
 package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
-package sinty.scheduler 0.2.0 sha256:70c7a1fb92d4fdffa22d20aa30814995a4295bba19279a2b9cf4ce8546c7561d path ../scheduler-core
+package sinty.scheduler 0.2.0 sha256:f5fe6c0849c405e98b1815b71f57f3ed696489146e24eb342511327bf3f0a8c7 path ../scheduler-core
 package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
 edge busservice dbus
