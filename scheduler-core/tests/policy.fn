@@ -1,0 +1,105 @@
+package sinty.scheduler
+
+import std.bytes
+import std.parse
+import std.text
+import texts
+
+test "the saved state reads and writes enabled" {
+    expect(ParseEnabled("# kept\nenabled = 1\n"))
+    expect(!ParseEnabled(""))
+    expect(!ParseEnabled("enabled=0\n"))
+    expect(SerializeEnabled(true) == "enabled=1\n")
+    expect(ParseEnabled(SerializeEnabled(true)))
+    expect(!ParseEnabled(SerializeEnabled(false)))
+}
+
+test "the module list names the scheduler module" {
+    expect(ListsModule("extra/sinty_scheduler.ko:\n"))
+    expect(ListsModule("kernel/fs/f2fs.ko:\nupdates/sinty_scheduler.ko.zst: kernel/x.ko\n"))
+    expect(!ListsModule("kernel/block/kyber-iosched.ko:\n"))
+}
+
+test "only real disks take the scheduler" {
+    expect(EligibleDisk("nvme0n1"))
+    expect(EligibleDisk("sda"))
+    expect(!EligibleDisk("loop3"))
+    expect(!EligibleDisk("dm-0"))
+    expect(!EligibleDisk("zram0"))
+    expect(!EligibleDisk("nbd1"))
+}
+
+test "the active scheduler is the bracketed one" {
+    expect(ActiveScheduler("[none] sinty kyber\n") == "none")
+    expect(ActiveScheduler("none [sinty]\n") == "sinty")
+    expect(ActiveScheduler("none\n") == "")
+}
+
+test "a user may classify only their own session" {
+    expect(LocalUser(1000))
+    expect(!LocalUser(999))
+    expect(!LocalUser(60000))
+    expect(PathAllowed(1001, "/user.slice/user-1001.slice/app-x.scope"))
+    expect(!PathAllowed(1001, "/user.slice/user-1002.slice/app-x.scope"))
+    expect(!PathAllowed(1001, "/user.slice/user-1001.slice/"))
+    expect(!PathAllowed(1001, "/user.slice/user-1001.slice/../../system.slice"))
+    expect(!PathAllowed(1001, "/user.slice/user-1001.slice/a b"))
+    expect(!PathAllowed(1001, "/user.slice/user-01001.slice/x"))
+    expect(!PathAllowed(1001, "/system.slice/x"))
+    expect(ValidClass("background"))
+    expect(!ValidClass("realtime"))
+}
+
+test "listed apps write in heavy bursts" {
+    const list = "# browsers\nfirefox\n  org.chromium.Chromium.desktop \ncom discord\n"
+    const user = "/user.slice/user-1001.slice/"
+    expect(FsyncHeavy(list, user + "app-firefox.scope"))
+    expect(FsyncHeavy(list, user + "app-org.chromium.Chromium.scope"))
+    expect(FsyncHeavy(list, user + "app-com_discord.scope"))
+    expect(!FsyncHeavy(list, user + "app-firefox-esr.scope"))
+    expect(!FsyncHeavy(list, user + "firefox.scope"))
+    expect(!FsyncHeavy(list, user + "app-.scope"))
+    expect(!FsyncHeavy("#firefox\n", user + "app-firefox.scope"))
+}
+
+test "an NVMe partition names its controller" {
+    expect(NVMeController("nvme0n1p2") == "nvme0")
+    expect(NVMeController("nvme12n1") == "nvme12")
+    expect(NVMeController("sda1") == "")
+    expect(NVMeController("nvme") == "")
+}
+
+fn page(size u64, offsets String, values String) own bytes.Bytes {
+    const opened = bytes.NewBuilder(size) else { panic("builder") }
+    var builder = opened
+    var index u64 = 0
+    while index < size {
+        discard builder.WriteByte(0)
+        index += 1
+    }
+    const at = texts.Fields(offsets)
+    const set = texts.Fields(values)
+    var item = 0
+    while item < at.Len() {
+        const offset = parse.U64(at.At(item)) else error { panic("offset") }
+        const value = parse.U64(set.At(item)) else error { panic("value") }
+        discard builder.SetByte(offset, value)
+        item += 1
+    }
+    const done = builder.Finish() else { panic("finish") }
+    done
+}
+
+test "the NVMe report decodes the identify and health pages" {
+    const identify = page(4096, "77 273 263 265 266 267 520 525", "5 64 4 1 98 1 95 1")
+    const health = page(512, "216", "7")
+    const report = NVMeReport(identify, health)
+    expect(text.Contains(report, "max_transfer_kib=128\n"))
+    expect(text.Contains(report, "hmb_preferred_kib=65536\n"))
+    expect(text.Contains(report, "power_states=5\n"))
+    expect(text.Contains(report, "autonomous_power=1\n"))
+    expect(text.Contains(report, "warning_kelvin=354\n"))
+    expect(text.Contains(report, "optional_commands=0x5f\n"))
+    expect(text.Contains(report, "volatile_cache=1\n"))
+    expect(text.Contains(report, "throttle_light_count=7\n"))
+}

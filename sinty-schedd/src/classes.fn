@@ -1,20 +1,9 @@
-package sinty.schedulerwire
+package sinty.schedd
 
 import busservice
 import dbus
-import std.bytes
+import sinty.scheduler
 import std.collections
-import std.text
-
-extern c fn buffer(size usize) *u8 as sinty_scheduler_buffer
-extern c fn freeBuffer(data *void) void as sinty_scheduler_release
-extern c fn schedulerClassify(
-    uid u32,
-    kind *const u8,
-    kindSize usize,
-    path *const u8,
-    pathSize usize
-) bool as sinty_scheduler_classify
 
 struct ClassRequest {
     Path String
@@ -39,37 +28,15 @@ fn readClasses(call dbus.Message) Option<own collections.Queue<ClassRequest>> {
     .Some($entries)
 }
 
-fn classify(uid u32, request ClassRequest) bool {
-    const kindSize = usize.From(text.ByteLen(request.Kind))
-    const pathSize = usize.From(text.ByteLen(request.Path))
-    const kind = bytes.FromText(request.Kind)
-    const path = bytes.FromText(request.Path)
-    // SAFETY: the two owned allocations remain valid through the synchronous classification.
-    unsafe {
-        const a = buffer(kindSize + 1)
-        const b = buffer(pathSize + 1)
-        const ok = copyRequest(kind, a, kindSize) && copyRequest(path, b, pathSize)
-        const allowed = ok && schedulerClassify(uid, a, kindSize, b, pathSize)
-        freeBuffer(a)
-        freeBuffer(b)
-        return allowed
-    }
-}
-
-fn copyRequest(value bytes.Bytes, out *u8, size usize) bool {
-    // SAFETY: the allocation has the provided size and one byte for the terminator.
-    unsafe {
-        value.CopyToRaw(out, u64.From(size)) else { return false }
-        *(out + size) = 0
-    }
-    true
-}
-
-fn classesReply(&bus busservice.Bus, call dbus.Message) own dbus.Message {
+fn classesReply(
+    &bus busservice.Bus,
+    sched scheduler.Scheduler,
+    call dbus.Message
+) own dbus.Message {
     if call.Signature != "a{ss}" return busservice.InvalidArguments(call)
     const uid = bus.ConnectionUser(call.Sender) else { return denied(call) }
-    if !localUser(uid) return denied(call)
-    if !schedulerEnabled() || !schedulerLoaded() return dbus.NewReturn(call)
+    if !scheduler.LocalUser(uid) return denied(call)
+    if !sched.Enabled || !sched.Loaded() return dbus.NewReturn(call)
     const request = readClasses(call)
     var pending = match request {
         None: { return busservice.InvalidArguments(call) }
@@ -79,7 +46,7 @@ fn classesReply(&bus busservice.Bus, call dbus.Message) own dbus.Message {
         match pending.Dequeue() {
             None: { break }
             Some(entry): {
-                if !classify(uid, entry) {
+                if !sched.Classify(uid, entry.Kind, entry.Path) {
                     return dbus.NewFailure(
                         call,
                         "dev.sinty.Scheduler1.Error.NotAuthorized",

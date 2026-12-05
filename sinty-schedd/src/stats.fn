@@ -1,83 +1,27 @@
-package sinty.schedulerwire
+package sinty.schedd
 
 import busservice
 import dbus
-import std.bytes
+import sinty.scheduler
+import std.format
 
-struct HashKeys {
-    Data **const u8
-    Count u32
-}
-
-extern c fn hashNew(
-    hash extern c fn(*const u8) u32,
-    equal extern c fn(*const u8, *const u8) i32,
-    release extern c fn(*void) void,
-    leave *const void
-) *void as g_hash_table_new_full
-extern c fn hashText(key *const u8) u32 as g_str_hash
-extern c fn sameText(a *const u8, b *const u8) i32 as g_str_equal
-extern c fn hashKeys(table *void) *HashKeys as g_hash_table_get_keys_as_ptr_array
-extern c fn releaseKeys(keys *HashKeys) void as g_ptr_array_unref
-extern c fn hashUnref(table *void) void as g_hash_table_unref
-extern c fn releaseMemory(value *void) void as g_free
-extern c fn readStats(table *void) void as sinty_scheduler_read_stats
-extern c fn lookupStat(table *void, name *const u8) i64 as sinty_scheduler_stat_lookup
-extern c fn copyKey(name *const u8) *u8 as g_strdup
-extern c fn recordStat(table *void, name *u8, value i64) void as sinty_scheduler_stat_record
-
-fn keyLength(key *const u8) usize {
-    var count usize = 0
-    // SAFETY: this is a terminated key held by the live table.
-    unsafe {
-        while *(key + count) != 0 {
-            count += 1
-        }
-    }
-    count
-}
-
-fn writeStats(&out dbus.Encoder, table *void) void {
-    // SAFETY: the live table owns its key strings through the synchronous encode.
-    unsafe {
-        const keys = hashKeys(table)
-        const found = *keys
-        var i usize = 0
-        while i < usize.From(found.Count) {
-            const key = *(found.Data + i)
-            writeStat(&out, table, key)
-            i += 1
-        }
-        releaseKeys(keys)
-    }
-}
-
-fn writeStat(&out dbus.Encoder, table *void, key *const u8) void {
-    // SAFETY: key is terminated by GLib and survives the copy and lookup.
-    unsafe {
-        const raw = bytes.CopyFromRaw(key, u64.From(keyLength(key))) else { return }
-        const name = raw.Text() else { return }
-        out.BeginStruct()
-        out.String(name)
-        out.Int64(lookupStat(table, key))
-    }
-}
-
-fn statsReply(state Announcements, call dbus.Message) own dbus.Message {
+fn statsReply(sched scheduler.Scheduler, state Announcements, call dbus.Message) own dbus.Message {
     const created = dbus.NewEncoder()
     var out = match created {
         None: { return busservice.Failed(call, "Unable to allocate statistics.") }
         Some(value): value
     }
+    var stats = sched.Stats()
+    stats.Set("announced_processes", i64.From(state.Processes.Len()))
+    stats.Set("announced_threads", state.Threads)
     const entries = out.BeginArray(8)
-    // SAFETY: the hash table is private, with GLib-owned keys and scalar values.
-    unsafe {
-        const table = hashNew(hashText, sameText, releaseMemory, null<*const void>())
-        readStats(table)
-        recordStat(table, copyKey(cString("announced_processes")), i64.From(state.Processes.Len()))
-        recordStat(table, copyKey(cString("announced_threads")), state.Threads)
-        writeStats(&out, table)
-        hashUnref(table)
+    var index = 0
+    while index < stats.Len() {
+        const name = stats.Names.At(index)
+        index += 1
+        out.BeginStruct()
+        out.String(name)
+        out.Int64(stats.Value(name))
     }
     out.EndArray(entries)
     var reply = dbus.NewReturn(call)
@@ -85,15 +29,20 @@ fn statsReply(state Announcements, call dbus.Message) own dbus.Message {
     reply
 }
 
-fn schedulerMethod(&bus busservice.Bus, &state Announcements, call dbus.Message) own dbus.Message {
-    if call.Member == "Announce" return announce(&bus, &state, call)
+fn schedulerMethod(
+    &bus busservice.Bus,
+    &state Announcements,
+    sched scheduler.Scheduler,
+    call dbus.Message
+) own dbus.Message {
+    if call.Member == "Announce" return announce(&bus, &state, sched.Enabled, call)
     if call.Member == "GetBackground" {
         if call.Signature != "" return busservice.InvalidArguments(call)
         return backgroundReply(&state, call)
     }
     if call.Member == "GetStats" {
         if call.Signature != "" return busservice.InvalidArguments(call)
-        return statsReply(state, call)
+        return statsReply(sched, state, call)
     }
     busservice.UnknownMethod(call)
 }

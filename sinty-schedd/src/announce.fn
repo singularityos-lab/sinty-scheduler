@@ -1,13 +1,12 @@
-package sinty.schedulerwire
+package sinty.schedd
 
 import busservice
 import dbus
+import sinty.scheduler
 import std.collections
 import std.format
 import std.fs
 import std.text
-
-extern c fn lowerThread(thread u32) void as sinty_scheduler_lower_thread
 
 struct AnnouncedProcess {
     Sender String
@@ -108,22 +107,27 @@ fn readThreads(
     .Some($threads)
 }
 
-fn lowerThreads(&threads collections.Queue<u32>) void {
-    if !schedulerEnabled() return
+fn lowerThreads(enabled bool, &threads collections.Queue<u32>) void {
+    if !enabled return
     var count = threads.Len()
     while count > 0 {
         count -= 1
         match threads.Dequeue() {
             None: { return }
             Some(tid): {
-                lowerThread(tid)
+                scheduler.LowerThread(tid)
                 threads.Enqueue(tid)
             }
         }
     }
 }
 
-fn announce(&bus busservice.Bus, &state Announcements, call dbus.Message) own dbus.Message {
+fn announce(
+    &bus busservice.Bus,
+    &state Announcements,
+    enabled bool,
+    call dbus.Message
+) own dbus.Message {
     if call.Signature != "au" return busservice.InvalidArguments(call)
     const pid = bus.ConnectionProcess(call.Sender) else {
         return busservice.Failed(call, "Unable to identify the calling process.")
@@ -132,7 +136,7 @@ fn announce(&bus busservice.Bus, &state Announcements, call dbus.Message) own db
         None: busservice.InvalidArguments(call)
         Some(threads): {
             var accepted = threads
-            lowerThreads(&accepted)
+            lowerThreads(enabled, &accepted)
             state.Add(call.Sender, pid, $accepted)
             dbus.NewReturn(call)
         }

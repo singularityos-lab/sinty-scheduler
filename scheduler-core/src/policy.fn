@@ -1,0 +1,147 @@
+package sinty.scheduler
+
+import std.text
+import texts
+
+fn ParseEnabled(content String) bool {
+    const lines = texts.Lines(content)
+    var enabled = false
+    var index = 0
+    while index < lines.Len() {
+        const pair = texts.Cut(lines.At(index), "=")
+        index += 1
+        if !pair.Found || texts.TrimSpace(pair.Before) != "enabled" continue
+        enabled = texts.TrimSpace(pair.After) == "1"
+    }
+    enabled
+}
+
+fn SerializeEnabled(enabled bool) String {
+    if enabled return "enabled=1\n"
+    "enabled=0\n"
+}
+
+fn ListsModule(content String) bool {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const entry = texts.Cut(lines.At(index), ":")
+        index += 1
+        if !entry.Found continue
+        if text.StartsWith(leafOf(entry.Before), "sinty_scheduler.ko") return true
+    }
+    false
+}
+
+fn LocalUser(uid u32) bool {
+    uid >= 1000 && uid < 60000
+}
+
+fn EligibleDisk(name String) bool {
+    const excluded = texts.Fields("loop ram zram dm- md sr fd nbd")
+    var index = 0
+    while index < excluded.Len() {
+        if text.StartsWith(name, excluded.At(index)) return false
+        index += 1
+    }
+    true
+}
+
+fn ActiveScheduler(content String) String {
+    const opening = texts.Cut(content, "[")
+    if !opening.Found return ""
+    const closing = texts.Cut(opening.After, "]")
+    if !closing.Found return ""
+    text.Copy(closing.Before)
+}
+
+fn PathAllowed(uid u32, path String) bool {
+    const prefix = "/user.slice/user-"
+    if !text.StartsWith(path, prefix) return false
+    const rest = texts.Slice(path, text.ByteLen(prefix), text.ByteLen(path))
+    const user = texts.Cut(rest, ".slice/")
+    if !user.Found || user.After == "" || !sameUser(user.Before, uid) return false
+    safeCgroupPath(user.After)
+}
+
+fn sameUser(value String, uid u32) bool {
+    const size = text.ByteLen(value)
+    if size == 0 || size > 10 return false
+    if size > 1 && texts.ByteAt(value, 0) == 48 return false
+    var index u64 = 0
+    var actual u64 = 0
+    while index < size {
+        const digit = texts.ByteAt(value, index)
+        if digit < 48 || digit > 57 return false
+        actual = actual * 10 + digit - 48
+        index += 1
+    }
+    actual == u64.From(uid)
+}
+
+fn safeCgroupPath(value String) bool {
+    const parts = texts.Split(value, 47)
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "." || part == ".." return false
+        if text.Contains(part, " ") || text.Contains(part, "\n") || text.Contains(part, "\t") {
+            return false
+        }
+    }
+    true
+}
+
+fn ValidClass(kind String) bool {
+    kind == "interactive" || kind == "normal" || kind == "background"
+}
+
+fn FsyncHeavy(list String, path String) bool {
+    const leaf = leafOf(path)
+    const size = text.ByteLen(leaf)
+    if size <= 10 || !text.StartsWith(leaf, "app-") || !text.EndsWith(leaf, ".scope") return false
+    const id = texts.Slice(leaf, 4, size - 6)
+    const lines = texts.Lines(list)
+    var index = 0
+    while index < lines.Len() {
+        const entry = texts.TrimSpace(lines.At(index))
+        index += 1
+        if entry == "" || text.StartsWith(entry, "#") continue
+        if scopeName(entry) == id return true
+    }
+    false
+}
+
+fn scopeName(entry String) String {
+    var app = text.Copy(entry)
+    if text.EndsWith(entry, ".desktop") {
+        app = text.Copy(texts.Slice(entry, 0, text.ByteLen(entry) - 8))
+    }
+    var out = ""
+    var index u64 = 0
+    while index < text.ByteLen(app) {
+        out = out + texts.FromCode(scopeByte(texts.ByteAt(app, index)))
+        index += 1
+    }
+    out
+}
+
+fn scopeByte(byte u64) u64 {
+    if (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) {
+        return byte
+    }
+    if (byte >= 48 && byte <= 57) || byte == 46 || byte == 45 || byte == 95 {
+        return byte
+    }
+    95
+}
+
+fn leafOf(path String) String {
+    var index = text.ByteLen(path)
+    while index > 0 {
+        if texts.ByteAt(path, index - 1) == 47 return texts.Slice(path, index, text.ByteLen(path))
+        index -= 1
+    }
+    text.Copy(path)
+}

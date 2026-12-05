@@ -1,0 +1,50 @@
+package sinty.scheduler
+
+test "the first f2fs mount from a device is maintained" {
+    const mounts = "/dev/root / erofs ro 0 0\ntmpfs /run tmpfs rw 0 0\n" +
+        "/dev/nvme0n1p2 /var f2fs rw,discard 0 0\n/dev/nvme0n1p2 /home f2fs rw,discard 0 0"
+    const found = F2fsMount(mounts)
+    expect(found.Device == "nvme0n1p2")
+    expect(found.Dir == "/var")
+    expect(F2fsMount("/dev/sda1 / ext4 rw 0 0\n").Device == "")
+}
+
+test "collection follows the free segment band" {
+    const band = NewBand(243464, 100000)
+    expect(band.Low == 24346 && band.High == 36519)
+    expect(Collect(false, 1000, band))
+    expect(Collect(true, 30000, band))
+    expect(!Collect(false, 30000, band))
+    expect(!Collect(true, 36519, band))
+    const tight = NewBand(243464, 1000)
+    expect(tight.Low == 400 && tight.High == 600)
+    expect(!CollectOnBattery(false, 300, tight.Low))
+    expect(CollectOnBattery(false, 90, tight.Low))
+    expect(CollectOnBattery(true, 300, tight.Low))
+    expect(!CollectOnBattery(true, 400, tight.Low))
+}
+
+test "tidying starts only on a nearly full disk" {
+    expect(!Tidy(false, 100, 400, 1000))
+    expect(Tidy(false, 200, 290, 1000))
+    expect(Tidy(true, 250, 290, 1000))
+    expect(!Tidy(false, 250, 290, 1000))
+    expect(!Tidy(true, 262, 290, 1000))
+    expect(!Tidy(true, 10, 0, 0))
+}
+
+test "full I/O pressure is read from the ten second average" {
+    const psi = "some avg10=47.59 avg60=62.49 avg300=34.00 total=1\n" +
+        "full avg10=37.56 avg60=51.31 avg300=27.90 total=1\n"
+    expect(FullPressure(psi) == 37.56)
+    expect(FullPressure("garbage") == 0.0)
+}
+
+test "a battery outweighs an offline charger" {
+    const on = MainsEntry(0, "Mains", "1")
+    const off = MainsEntry(0, "Mains", "0")
+    expect(on > 0 && off == 0)
+    expect(MainsEntry(on, "Battery", "1") > 0)
+    expect(MainsEntry(off, "Battery", "1") < 0)
+    expect(MainsEntry(0, "USB", "1") > 0)
+}

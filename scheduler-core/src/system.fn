@@ -1,0 +1,333 @@
+package sinty.scheduler
+
+import linux
+import std.bytes
+import std.fs
+import std.io
+import std.text
+import sysfiles
+import texts
+
+struct Scheduler {
+    Root String
+    Enabled bool = false
+    limitDisks texts.List
+    limitValues texts.List
+    marked texts.List
+
+    fn Read(self, path String, limit u64) Result<String, fs.HostError> {
+        fs.ReadTextSync(self.Root + path, limit)
+    }
+
+    fn ReadOr(self, path String, limit u64, fallback String) String {
+        match self.Read(path, limit) {
+            Ok(content): content
+            Err(error): text.Copy(fallback)
+        }
+    }
+
+    fn Write(self, path String, value String) bool {
+        if !self.Has(path) return false
+        const descriptor = linux.OpenToReplace(self.Root + path) else error {
+            return false
+        }
+        const data = bytes.FromText(value)
+        const written = linux.WriteSome(descriptor, data)
+        linux.CloseDescriptor(descriptor)
+        match written {
+            Ok(count): count == text.ByteLen(value)
+            Err(error): false
+        }
+    }
+
+    fn Has(self, path String) bool {
+        sysfiles.Exists(self.Root + path)
+    }
+
+    fn Loaded(self) bool {
+        self.Has("/sys/kernel/sinty_scheduler/classes")
+    }
+
+    fn Native(self) bool {
+        self.Has("/sys/kernel/sinty_scheduler/enable")
+    }
+
+    fn Installed(self) bool {
+        if self.Native() return true
+        const path = "/lib/modules/" + linux.KernelRelease() + "/modules.dep"
+        match self.Read(path, 16777216) {
+            Err(error): false
+            Ok(content): ListsModule(content)
+        }
+    }
+
+    fn Disks(self) texts.List {
+        const names = sysfiles.Children(self.Root + "/sys/block")
+        var disks = texts.NewList()
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if !EligibleDisk(name) continue
+            disks.Append($name)
+        }
+        disks
+    }
+
+    fn Attach(&self) void {
+        const disks = self.Disks()
+        var index = 0
+        while index < disks.Len() {
+            self.attachQueue(disks.At(index))
+            index += 1
+        }
+    }
+
+    fn Detach(&self) void {
+        const disks = self.Disks()
+        var index = 0
+        while index < disks.Len() {
+            self.detachQueue(disks.At(index))
+            index += 1
+        }
+    }
+
+    fn queue(self, disk String, property String) String {
+        "/sys/block/" + disk + "/queue/" + property
+    }
+
+    fn active(self, disk String) String {
+        const content = self.Read(self.queue(disk, "scheduler"), 256) else error {
+            return ""
+        }
+        ActiveScheduler(content)
+    }
+
+    fn rotational(self, disk String) bool {
+        match self.Read(self.queue(disk, "rotational"), 16) {
+            Err(error): true
+            Ok(content): text.StartsWith(content, "1")
+        }
+    }
+
+    fn attachQueue(&self, disk String) void {
+        if self.rotational(disk) return
+        const current = self.active(disk)
+        if current == "" || current == "sinty" return
+        if !self.Write(self.queue(disk, "scheduler"), "sinty") {
+            const refused = "warning: sinty-schedd: " + disk + " refused the scheduler\n"
+            discard io.WriteStderrText(refused)
+            return
+        }
+        const size = self.queue(disk, "max_sectors_kb")
+        const before = self.Read(size, 32) else error {
+            return
+        }
+        if self.limitDisks.Find(disk) < 0 {
+            self.limitDisks.Append(text.Copy(disk))
+            self.limitValues.Append($before)
+        }
+        discard self.Write(size, "512")
+    }
+
+    fn detachQueue(&self, disk String) void {
+        const current = self.active(disk)
+        if current != "sinty" return
+        discard self.Write(self.queue(disk, "scheduler"), "none")
+        const known = self.limitDisks.Find(disk)
+        if known < 0 return
+        discard self.Write(self.queue(disk, "max_sectors_kb"), self.limitValues.At(known))
+        self.limitDisks = self.limitDisks.WithoutAt(known)
+        self.limitValues = self.limitValues.WithoutAt(known)
+    }
+
+    fn Limit(self, disk String) String {
+        const known = self.limitDisks.Find(disk)
+        if known < 0 return ""
+        self.limitValues.At(known)
+    }
+
+    fn SetClass(self, kind String, path String) bool {
+        if text.ByteLen(kind) + text.ByteLen(path) > 1023 return false
+        self.Write("/sys/kernel/sinty_scheduler/classes", kind + " " + path)
+    }
+
+    fn ScanScopes(&self) void {
+        self.markShells("/user.slice", 4)
+    }
+
+    fn markShells(&self, relative String, depth u32) void {
+        if depth == 0 || text.ByteLen(relative) > 1009 return
+        const found = linux.Subdirectories(self.Root + "/sys/fs/cgroup" + relative) else error {
+            return
+        }
+        const names = texts.Split(found, 0)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if name == "" continue
+            const path = relative + "/" + name
+            if text.ByteLen(path) > 1023 continue
+            if name == "init" {
+                self.markInit(path)
+                continue
+            }
+            self.markShells(path, depth - 1)
+        }
+    }
+
+    fn markInit(&self, path String) void {
+        if self.marked.Contains(path) return
+        if self.SetClass("background", path) {
+            self.marked.Append(text.Copy(path))
+        }
+    }
+
+    fn MarkedCount(self) i32 {
+        self.marked.Len()
+    }
+
+    fn Scan(&self) void {
+        self.Attach()
+        self.ScanScopes()
+    }
+
+    fn Restore(&self) bool {
+        match self.Read("/var/lib/sinty-scheduler/state", 64) {
+            Err(error): {}
+            Ok(content): { self.Enabled = ParseEnabled(content) }
+        }
+        if !self.Enabled return true
+        self.apply()
+    }
+
+    fn ChangeEnabled(&self, enabled bool) bool {
+        const before = self.Enabled
+        self.Enabled = enabled
+        if !self.apply() {
+            self.Enabled = before
+            discard self.apply()
+            return false
+        }
+        self.save()
+        true
+    }
+
+    fn apply(&self) bool {
+        if self.Enabled return self.enable()
+        self.disable()
+        true
+    }
+
+    fn enable(&self) bool {
+        if self.Native() return self.Write("/sys/kernel/sinty_scheduler/enable", "1")
+        if !self.Loaded() && !self.modprobe(false) return false
+        self.Attach()
+        true
+    }
+
+    fn disable(&self) void {
+        self.marked = texts.NewList()
+        const classes = "/sys/kernel/sinty_scheduler/classes"
+        if self.Native() {
+            discard self.Write("/sys/kernel/sinty_scheduler/enable", "0")
+            discard self.Write(classes, "clear")
+            return
+        }
+        if !self.Loaded() return
+        self.Detach()
+        discard self.Write(classes, "clear")
+        discard self.modprobe(true)
+    }
+
+    fn modprobe(self, remove bool) bool {
+        if self.Root != "" return false
+        var vector = "modprobe\0"
+        if remove {
+            vector = vector + "-r\0"
+        }
+        vector = vector + "sinty_scheduler\0"
+        const ended = linux.RunTool(linux.NewTool("/usr/sbin/modprobe", vector)) else error {
+            discard io.WriteStderrText("warning: modprobe: " + linux.Describe(error) + "\n")
+            return false
+        }
+        if !ended.Succeeded() {
+            discard io.WriteStderrText("warning: modprobe: " + ended.Text() + "\n")
+        }
+        ended.Succeeded()
+    }
+
+    fn save(self) void {
+        const directory = self.Root + "/var/lib/sinty-scheduler"
+        const state = SerializeEnabled(self.Enabled)
+        const written = sysfiles.WriteAtomic(directory + "/state", state, 420)
+        match written {
+            Ok: { discard linux.SyncPath(directory) }
+            Err(message): { discard io.WriteStderrText("warning: " + message + "\n") }
+        }
+    }
+
+    fn Classify(self, uid u32, kind String, path String) bool {
+        if !PathAllowed(uid, path) || !ValidClass(kind) return false
+        if self.fsyncHeavy(path) {
+            discard self.SetClass(kind + ",fsync", path)
+            return true
+        }
+        discard self.SetClass(kind, path)
+        true
+    }
+
+    fn fsyncHeavy(self, path String) bool {
+        self.listed("/usr/share/sinty-scheduler/fsync-heavy.conf", path) ||
+            self.listed("/etc/sinty-scheduler/fsync-heavy.conf", path)
+    }
+
+    fn listed(self, list String, path String) bool {
+        match self.Read(list, 16384) {
+            Err(error): false
+            Ok(content): FsyncHeavy(content, path)
+        }
+    }
+
+    fn Stats(self) Stats {
+        var stats = Stats { Names = texts.NewList() Values = texts.NewList() }
+        if self.Native() {
+            self.collect(&stats, "/sys/kernel/sinty_scheduler/stats")
+            return stats
+        }
+        const disks = self.Disks()
+        var index = 0
+        while index < disks.Len() {
+            self.collect(&stats, self.queue(disks.At(index), "iosched/stats"))
+            index += 1
+        }
+        stats
+    }
+
+    fn collect(self, &stats Stats, path String) void {
+        const content = self.Read(path, 2048) else error {
+            return
+        }
+        const lines = texts.Lines(content)
+        var index = 0
+        while index < lines.Len() {
+            stats.AddLine(lines.At(index))
+            index += 1
+        }
+    }
+}
+
+fn NewScheduler(root String) Scheduler {
+    Scheduler {
+        Root = text.Copy(root)
+        limitDisks = texts.NewList()
+        limitValues = texts.NewList()
+        marked = texts.NewList()
+    }
+}
+
+fn LowerThread(thread u32) void {
+    const id = i32.From(thread) else error { return }
+    discard linux.SetIOPriority(id, 3, 0)
+}

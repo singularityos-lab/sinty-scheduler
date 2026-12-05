@@ -1,13 +1,10 @@
 format foundation.package/v1
 name sinty.scheduler
-version 0.1.0
-language 1
-fcs standard
+version 0.2.0
+sdk ^1.1.0
 source src
-native_library c
-native_name sinty_scheduler
-foreign c sinty_scheduler_native 0.1.0 path native abi c/v1
-native_source native/devices.c
-native_source native/control.c
-native_source native/maintenance.c
-native_source native/stats.c
+test_source tests
+dependency linux ^0.2.4 registry foundation
+dependency sysfiles ^0.1.5 registry foundation
+dependency texts ^0.1.13 registry foundation
+target linux

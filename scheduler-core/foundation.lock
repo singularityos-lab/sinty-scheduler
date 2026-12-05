@@ -1,5 +1,12 @@
 format foundation.lock/v1
-root sinty.scheduler 0.1.0
+root sinty.scheduler 0.2.0
 target linux
-native c sinty_scheduler - sha256:8542b7cf2c8d2d6d46fc03c144c905cf46acbd3fd1924c31ffb6c814f7ea5ba2
-foreign c sinty_scheduler_native 0.1.0 path native abi c/v1 sha256:cfffc9bde38104d0abf87f407fea1f104389339a1385b37d41df1411f1d6371c
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
+package sysfiles 0.1.5 sha256:be21c7606b41621a88bd5ba5298d55ed69b616302b321cd05861dfc69a7d67a3 registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+edge linux texts
+edge sinty.scheduler linux
+edge sinty.scheduler sysfiles
+edge sinty.scheduler texts
+edge sysfiles linux
+edge sysfiles texts

@@ -1,14 +1,13 @@
-package sinty.schedulerwire
+package sinty.schedd
 
 import busservice
 import dbus
 import linux
+import sinty.scheduler
 import std.collections
 import std.fs
 import std.text
 
-extern c fn schedulerChangeEnabled(enabled bool) bool as sinty_scheduler_change_enabled
-extern c fn localUser(uid u32) bool as sinty_scheduler_local_user
 
 struct Authorization {
     Serial u32
@@ -21,7 +20,12 @@ fn denied(call dbus.Message) own dbus.Message {
     dbus.NewFailure(call, "dev.sinty.Scheduler1.Error.NotAuthorized", "Not authorized.")
 }
 
-fn enableReply(&bus busservice.Bus, object busservice.Object, call dbus.Message) own dbus.Message {
+fn enableReply(
+    &bus busservice.Bus,
+    &sched scheduler.Scheduler,
+    object busservice.Object,
+    call dbus.Message
+) own dbus.Message {
     const arguments = call.Arguments()
     var reader = match arguments {
         None: { return busservice.InvalidArguments(call) }
@@ -29,7 +33,7 @@ fn enableReply(&bus busservice.Bus, object busservice.Object, call dbus.Message)
     }
     const enabled = reader.Bool()
     if reader.Failed() || reader.Remaining() != 0 return busservice.InvalidArguments(call)
-    if !schedulerChangeEnabled(enabled) {
+    if !sched.ChangeEnabled(enabled) {
         return dbus.NewFailure(
             call,
             "dev.sinty.Scheduler1.Error.Failed",
@@ -37,14 +41,14 @@ fn enableReply(&bus busservice.Bus, object busservice.Object, call dbus.Message)
         )
     }
     var changed = busservice.NoValues()
-    changed.Flag("Enabled", schedulerEnabled())
+    changed.Flag("Enabled", sched.Enabled)
     bus.Announce(object.Changed(changed, "Enabled"))
     dbus.NewReturn(call)
 }
 
 fn checkLocal(&bus busservice.Bus, call dbus.Message) bool {
     const uid = bus.ConnectionUser(call.Sender) else { return false }
-    localUser(uid)
+    scheduler.LocalUser(uid)
 }
 
 fn sessionTracking() bool {
@@ -90,15 +94,17 @@ fn ownerName(result dbus.Message) Result<Option<String>, busservice.Error> {
 
 fn enableLocally(
     &bus busservice.Bus,
+    &sched scheduler.Scheduler,
     object busservice.Object,
     call dbus.Message
 ) own dbus.Message {
     if !checkLocal(&bus, call) return denied(call)
-    enableReply(&bus, object, call)
+    enableReply(&bus, &sched, object, call)
 }
 
 fn requestEnable(
     &bus busservice.Bus,
+    &sched scheduler.Scheduler,
     &pending collections.Queue<own Authorization>,
     object busservice.Object,
     call dbus.Message
@@ -106,7 +112,7 @@ fn requestEnable(
     if call.Signature != "b" return .Some(busservice.InvalidArguments(call))
     const found = polkitOwner(&bus) else { return .Some(denied(call)) }
     const owner = match found {
-        None: { return .Some(enableLocally(&bus, object, call)) }
+        None: { return .Some(enableLocally(&bus, &sched, object, call)) }
         Some(name): name
     }
     const question = busservice.PolkitQuestion(call.Sender, "dev.sinty.scheduler.manage", true)
@@ -132,16 +138,17 @@ fn requestEnable(
 
 fn policyReply(
     &bus busservice.Bus,
+    &sched scheduler.Scheduler,
     object busservice.Object,
     call dbus.Message,
     policy dbus.Message
 ) own dbus.Message {
-    if missingPolicy(policy) return enableLocally(&bus, object, call)
+    if missingPolicy(policy) return enableLocally(&bus, &sched, object, call)
     match busservice.PolkitAnswer(policy) {
         None: denied(call)
         Some(allowed): {
-            if allowed return enableReply(&bus, object, call)
-            if !sessionTracking() return enableLocally(&bus, object, call)
+            if allowed return enableReply(&bus, &sched, object, call)
+            if !sessionTracking() return enableLocally(&bus, &sched, object, call)
             denied(call)
         }
     }
@@ -155,6 +162,7 @@ fn matchesAuthorization(entry Authorization, reply dbus.Message) bool {
 
 fn finishAuthorization(
     &bus busservice.Bus,
+    &sched scheduler.Scheduler,
     &pending collections.Queue<own Authorization>,
     object busservice.Object,
     reply dbus.Message
@@ -166,7 +174,7 @@ fn finishAuthorization(
             None: { return }
             Some(entry): {
                 if matchesAuthorization(entry, reply) {
-                    bus.Answer(entry.Call, policyReply(&bus, object, entry.Call, reply))
+                    bus.Answer(entry.Call, policyReply(&bus, &sched, object, entry.Call, reply))
                     return
                 }
                 pending.Enqueue($entry)

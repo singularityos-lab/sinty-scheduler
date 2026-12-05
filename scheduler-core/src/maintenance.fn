@@ -1,547 +1,185 @@
 package sinty.scheduler
 
+import linux
 import std.format
 import std.io
+import std.parse
+import std.text
+import std.time
+import sysfiles
+import texts
 
-struct CareSpace {
-    Blocks u64
-    Available u64
-    Unit u64
-}
-
-struct NvmePages {
-    Identify *u8
-    Health *u8
-}
-
-extern c fn hostSleep(microseconds usize) void as g_usleep
-extern c fn hostNow() i64 as g_get_real_time
-extern c fn startThread(
-    name *const u8,
-    run extern c fn(*void) *void,
-    data *void
-) *void as g_thread_new
-extern c fn releaseThread(thread *void) void as g_thread_unref
-
-extern c fn schedulerSpace(path *const u8, &space CareSpace) bool as sinty_scheduler_space
-extern c fn schedulerTrimOpen(path *const u8) i32 as sinty_scheduler_trim_open
-extern c fn schedulerClose(fd i32) void as sinty_scheduler_close
-extern c fn schedulerTrimChunk(
-    fd i32,
-    start u64,
-    length u64,
-    minimum u64
-) bool as sinty_scheduler_trim_chunk
-struct AlignedPage {
-    Data *u8
-}
-
-extern c fn openNvme(path *const u8) i32 as sinty_scheduler_nvme_open
-extern c fn nvmeCommand(
-    fd i32,
-    opcode u8,
-    nsid u32,
-    cdw10 u32,
-    output *u8,
-    length u32,
-    timeoutMs u32
-) bool as sinty_scheduler_nvme_command
-extern c fn alignPage(&page AlignedPage, alignment usize, count usize) i32 as posix_memalign
-extern c fn freePage(page *void) void as free
-
-fn schedulerNvmePages(path *const u8, &pages NvmePages) bool {
-    // SAFETY: the controller is opened by path, and both buffers cover the ioctl lengths.
-    unsafe {
-        const fd = openNvme(path)
-        if fd < 0 return false
-        var identify = AlignedPage { Data = null<*u8>() }
-        var health = AlignedPage { Data = null<*u8>() }
-        const ok = alignPage(&identify, 4096, 4096) == 0 &&
-            alignPage(&health, 4096, 512) == 0 &&
-            fetchNvmePages(fd, identify.Data, health.Data)
-        schedulerClose(fd)
-        if !ok {
-            freePage(identify.Data)
-            freePage(health.Data)
-            return false
-        }
-        pages.Identify = identify.Data
-        pages.Health = health.Data
-    }
-    true
-}
-
-fn fetchNvmePages(fd i32, identify *u8, health *u8) bool {
-    // SAFETY: the caller keeps the two aligned output buffers live for each command.
-    unsafe {
-        if !nvmeCommand(fd, 6, 0, 1, identify, 4096, 5000) return false
-        return nvmeCommand(fd, 2, 4294967295, (127 << 16) | 2, health, 512, 5000)
-    }
-}
-
-fn schedulerNvmeRelease(&pages NvmePages) void {
-    // SAFETY: both buffers were allocated by posix_memalign for this request.
-    unsafe {
-        freePage(pages.Identify)
-        freePage(pages.Health)
-    }
-}
-
-fn schedulerAttrPath(base *const u8, name *const u8, fileName *const u8) *u8 {
-    // SAFETY: the path separator is a process-lifetime literal.
-    unsafe {
-        return concatPath(base, name, cString("/"), fileName)
-    }
-}
-
-fn schedulerSleep(seconds u32) void {
-    hostSleep(usize.From(seconds) * 1000000)
-}
-
-fn schedulerNow() i64 {
-    hostNow() / 1000000
-}
-
-fn schedulerSaveNvme(path *const u8, data *const u8, count usize) void {
-    // SAFETY: the directory name is a process-lifetime literal.
-    unsafe {
-        discard makeParents(cString("/run/sinty-scheduler"), 493)
-    }
-    discard writeContents(path, data, count, 1)
-}
-
-fn schedulerTrimWarning(offset u64) void {
-    discard io.WriteStderrText("warning: trim stopped at " + format.U64(offset) + "\n")
-}
-
-fn schedulerF2fsWarning(attr *const u8) void {
-    discard io.WriteStderrText("warning: f2fs " + terminatedText(attr) + ": write refused\n")
-}
-
-fn schedulerCareStatus(collecting bool, free u64) void {
-    const flag = "on" if collecting else "off"
-    const message = "info: f2fs collection " + flag + ", " + format.U64(free) + " free segments\n"
-    discard io.WriteStderrText(message)
-}
-
-extern c fn CareThread(data *void) *void as sinty_scheduler_care_thread {
-    discard data
-    CareLoop()
-    // SAFETY: the thread callback returns no result.
-    unsafe {
-        return null<*void>()
-    }
-}
-
-extern c fn StartCare() void as sinty_scheduler_start_care {
-    // SAFETY: both the thread name and callback outlive the new thread.
-    unsafe {
-        const thread = startThread(cString("disk-care"), CareThread, null<*void>())
-        releaseThread(thread)
-    }
-}
-
-extern c fn CareLoop() void as sinty_scheduler_care_loop {
-    schedulerSleep(60)
-    // SAFETY: the parsed mount offsets are bounded by the owned mounts buffer.
-    unsafe {
-        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
-        if schedulerReadFile(cString("/proc/mounts"), &file) == 0 return
-        var root = CareMount { DeviceStart = 0 DeviceLength = 0 DirStart = 0 DirLength = 0 }
-        const found = F2fsMount(file.Data, boundedLength(file.Count, 16384), &root)
-        if !found || root.DirLength > 255 {
-            schedulerRelease(file.Data)
-            return
-        }
-        const device = copyTerminated(span(file.Data + root.DeviceStart, root.DeviceLength))
-        const dir = copyTerminated(span(file.Data + root.DirStart, root.DirLength))
-        schedulerRelease(file.Data)
-        maintain(device, dir)
-    }
-}
-
-fn copyTerminated(value ByteSpan) *u8 {
-    // SAFETY: the returned allocation owns a copy with room for its terminator.
-    unsafe {
-        const bytes = schedulerBuffer(value.Count + 1)
-        copyClassBytes(bytes, value.Data, value.Count)
-        *(bytes + value.Count) = 0
-        return bytes
-    }
-}
-
-struct MaintenanceState {
+struct Care {
+    Root String
+    Stage u32 = 0
+    Device String = ""
+    Dir String = ""
     Collecting bool = false
     WaitMs u32 = 0
-}
+    TrimSize u64 = 0
+    TrimAt u64 = 0
 
-fn maintain(device *const u8, dir *const u8) void {
-    // SAFETY: device and dir remain live on the maintenance thread.
-    unsafe {
-        setF2fs(device, cString("discard_io_aware"), cString("0"), 1)
-        saveNvme(device)
-        setF2fs(device, cString("gc_urgent"), cString("0"), 1)
-        var state = MaintenanceState {}
-        while true {
-            schedulerSleep(maintenanceStep(device, dir, &state))
+    fn Step(&self) u64 {
+        if self.Stage == 0 {
+            self.Stage = 1
+            return 60
+        }
+        if self.Stage == 1 return self.start()
+        if self.Stage == 3 return 0
+        if self.TrimSize > 0 return self.trimChunk()
+        self.maintain()
+    }
+
+    fn start(&self) u64 {
+        const mounts = NewScheduler(self.Root)
+        const content = mounts.Read("/proc/mounts", 16384) else error {
+            self.Stage = 3
+            return 0
+        }
+        const found = F2fsMount(content)
+        if found.Device == "" || text.ByteLen(found.Dir) > 255 {
+            self.Stage = 3
+            return 0
+        }
+        self.Device = text.Copy(found.Device)
+        self.Dir = text.Copy(found.Dir)
+        self.setF2fs("discard_io_aware", "0")
+        self.saveNVMe()
+        self.setF2fs("gc_urgent", "0")
+        self.Stage = 2
+        30
+    }
+
+    fn attributePath(self, name String) String {
+        "/sys/fs/f2fs/" + self.Device + "/" + name
+    }
+
+    fn setF2fs(self, name String, value String) void {
+        const writer = NewScheduler(self.Root)
+        if !writer.Write(self.attributePath(name), value) {
+            discard io.WriteStderrText("warning: f2fs " + name + ": write refused\n")
         }
     }
-}
 
-fn maintenanceStep(
-    device *const u8,
-    dir *const u8,
-    &state MaintenanceState
-) u32 {
-    // SAFETY: the path and the scheduler's output records are live for each synchronous call.
-    unsafe {
-        const free = freeSegments(device)
-        var space = CareSpace { Blocks = 0 Available = 0 Unit = 0 }
-        match free {
-            None: { return 30 }
-            Some(segments): {
-                if !schedulerSpace(dir, &space) return 30
-                const mains = mainsPower()
-                const bytes = space.Blocks * space.Unit
-                updateCollection(device, segments, bytes / 2097152, space, mains, &state)
-                if mains && trimDue() {
-                    trimDisk(dir, bytes)
-                }
-                return 30 if mains || state.Collecting else 120
-            }
+    fn maintain(&self) u64 {
+        const writer = NewScheduler(self.Root)
+        const line = writer.Read(self.attributePath("free_segments"), 32) else error { return 30 }
+        const free = parse.U64(texts.TrimSpace(line)) else error { return 30 }
+        const space = linux.SpaceOf(self.Root + self.Dir) else error { return 30 }
+        const mains = self.mainsPower()
+        self.update(free, space.Total / 2097152, space.Free / 2097152, mains)
+        if mains && self.trimDue() {
+            self.TrimSize = space.Total
+            self.TrimAt = 0
+            return self.trimChunk()
         }
+        if mains || self.Collecting return 30
+        120
     }
-    30
-}
 
-fn updateCollection(
-    device *const u8,
-    free u64,
-    total u64,
-    space CareSpace,
-    mains bool,
-    &state MaintenanceState
-) void {
-    const available = space.Available * space.Unit / 2097152
-    var band = CareBand { Low = 0 High = 0 }
-    Band(total, available, &band)
-    const urgent = if mains {
-        Collect(state.Collecting, free, band.Low, band.High)
-    } else {
-        CollectOnBattery(state.Collecting, free, band.Low)
-    }
-    const next = urgent || (mains && Tidy(state.Collecting, free, available, total))
-    if next {
-        updateCollectionWait(device, free, band.Low, urgent, &state)
-    }
-    if next != state.Collecting {
-        switchCollection(device, free, next)
-        state.Collecting = next
-    }
-}
-
-fn updateCollectionWait(
-    device *const u8,
-    free u64,
-    low u64,
-    urgent bool,
-    &state MaintenanceState
-) void {
-    const slower = !urgent || (free >= low / 4 && pressure() > 30.0)
-    const wanted u32 = 500 if slower else 100
-    if wanted == state.WaitMs return
-    // SAFETY: the selected delay and the attribute name are terminated static literals.
-    unsafe {
-        const attr = cString("gc_urgent_sleep_time")
-        if slower {
-            setF2fs(device, attr, cString("500"), 3)
-        } else {
-            setF2fs(device, attr, cString("100"), 3)
+    fn update(&self, free u64, total u64, available u64, mains bool) void {
+        const band = NewBand(total, available)
+        var urgent = CollectOnBattery(self.Collecting, free, band.Low)
+        if mains {
+            urgent = Collect(self.Collecting, free, band)
         }
-    }
-    state.WaitMs = wanted
-}
-
-fn switchCollection(device *const u8, free u64, next bool) void {
-    // SAFETY: the attribute and its fixed values have static storage.
-    unsafe {
-        const attr = cString("gc_urgent")
+        const next = urgent || (mains && Tidy(self.Collecting, free, available, total))
         if next {
-            setF2fs(device, attr, cString("3"), 1)
+            self.pace(free, band.Low, urgent)
+        }
+        if next == self.Collecting return
+        if next {
+            self.setF2fs("gc_urgent", "3")
         } else {
-            setF2fs(device, attr, cString("0"), 1)
+            self.setF2fs("gc_urgent", "0")
         }
+        self.Collecting = next
+        const flag = "on" if next else "off"
+        discard io.WriteStderrText("info: f2fs collection " + flag + ", " + format.U64(free) +
+            " free segments\n")
     }
-    schedulerCareStatus(next, free)
-}
 
-fn setF2fs(device *const u8, attr *const u8, value *const u8, count usize) void {
-    // SAFETY: the native adapter takes a borrowed device and returns an owned pathname.
-    unsafe {
-        const path = schedulerAttrPath(cString("/sys/fs/f2fs/"), device, attr)
-        if schedulerWriteFile(path, value, count) == 0 {
-            schedulerF2fsWarning(attr)
-        }
-        schedulerRelease(path)
+    fn pace(&self, free u64, low u64, urgent bool) void {
+        const slower = !urgent || (free >= low / 4 && self.pressure() > 30.0)
+        const wanted u32 = 500 if slower else 100
+        if wanted == self.WaitMs return
+        self.setF2fs("gc_urgent_sleep_time", format.U32(wanted))
+        self.WaitMs = wanted
     }
-}
 
-fn freeSegments(device *const u8) Option<u64> {
-    // SAFETY: only the bounded read result is parsed before the strings are released.
-    unsafe {
-        const path = schedulerAttrPath(cString("/sys/fs/f2fs/"), device, cString("free_segments"))
-        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
-        const read = schedulerReadFile(path, &file)
-        schedulerRelease(path)
-        if read == 0 return .None
-        const bytes = trimKernel(span(file.Data, boundedLength(file.Count, 32)))
-        const value = unsignedDecimal(bytes)
-        schedulerRelease(file.Data)
-        return value
+    fn pressure(self) f64 {
+        const reader = NewScheduler(self.Root)
+        const content = reader.Read("/proc/pressure/io", 256) else error { return 0.0 }
+        FullPressure(content)
     }
-}
 
-fn kernelSpace(byte u8) bool {
-    byte == 32 || byte == 10
-}
-
-fn trimKernel(value ByteSpan) ByteSpan {
-    var start usize = 0
-    var end = value.Count
-    while start < end && kernelSpace(byteAt(value, start)) {
-        start += 1
-    }
-    while end > start && kernelSpace(byteAt(value, end - 1)) {
-        end -= 1
-    }
-    subspan(value, start, end)
-}
-
-fn unsignedDecimal(value ByteSpan) Option<u64> {
-    if value.Count == 0 return .None
-    const first = byteAt(value, 0)
-    var start usize = 0
-    if first == 43 || first == 45 {
-        start = 1
-    }
-    if start == value.Count return .None
-    const digits = subspan(value, start, value.Count)
-    match decimalMagnitude(digits) {
-        None: { return .None }
-        Some(number): {
-            if first == 45 && number != 0 return .None
-            return .Some(number)
-        }
-    }
-    .None
-}
-
-fn decimalMagnitude(value ByteSpan) Option<u64> {
-    if byteAt(value, 0) == 95 || byteAt(value, value.Count - 1) == 95 return .None
-    var offset usize = 0
-    var accumulator u64 = 0
-    while offset < value.Count {
-        const byte = byteAt(value, offset)
-        offset += 1
-        if byte == 95 continue
-        if byte < 48 || byte > 57 return .None
-        const digit = u64.From(byte - 48)
-        if accumulator > (18446744073709551615 - digit) / 10 return .None
-        accumulator = accumulator * 10 + digit
-    }
-    .Some(accumulator)
-}
-
-fn pressure() f64 {
-    // SAFETY: PSI bytes are borrowed only until freeing the file allocation.
-    unsafe {
-        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
-        if schedulerReadFile(cString("/proc/pressure/io"), &file) == 0 return 0.0
-        const value = FullPressure(file.Data, boundedLength(file.Count, 256))
-        schedulerRelease(file.Data)
-        return value
-    }
-}
-
-fn mainsPower() bool {
-    // SAFETY: each borrowed supply name is processed before advancing its directory.
-    unsafe {
-        const base = cString("/sys/class/power_supply/")
-        const handle = schedulerDirOpen(base)
-        if isNull(handle) return true
-        var found usize = 0
+    fn mainsPower(self) bool {
+        const base = "/sys/class/power_supply/"
+        const names = sysfiles.Children(self.Root + base)
+        if names.Len() == 0 && !sysfiles.Exists(self.Root + base) return true
+        const reader = NewScheduler(self.Root)
         var status i32 = 0
-        while found < 16 {
-            const name = schedulerDirNext(handle)
-            if isNull(name) break
-            match powerEntry(base, name, status) {
-                None: {}
-                Some(next): {
-                    status = next
-                    found += 1
-                }
-            }
+        var index = 0
+        var found = 0
+        while index < names.Len() && found < 16 {
+            const name = names.At(index)
+            index += 1
+            const kind = reader.Read(base + name + "/type", 16) else error { continue }
+            const online = reader.ReadOr(base + name + "/online", 8, "")
+            status = MainsEntry(status, texts.TrimSpace(kind), texts.TrimSpace(online))
+            found += 1
         }
-        schedulerDirClose(handle)
-        return status >= 0
+        status >= 0
     }
-}
 
-fn powerEntry(base *const u8, name *const u8, previous i32) Option<i32> {
-    if terminatedLength(name) > 127 - 24 - 7 return .None
-    // SAFETY: read results and combined bytes live until classification is finished.
-    unsafe {
-        const path = schedulerAttrPath(base, name, cString("type"))
-        var kind = SchedulerFile { Data = null<*u8>() Count = 0 }
-        const read = schedulerReadFile(path, &kind)
-        schedulerRelease(path)
-        if read == 0 return .None
-        const onlinePath = schedulerAttrPath(base, name, cString("online"))
-        var online = SchedulerFile { Data = null<*u8>() Count = 0 }
-        discard schedulerReadFile(onlinePath, &online)
-        schedulerRelease(onlinePath)
-        const status = readPower(kind, online, previous)
-        schedulerRelease(kind.Data)
-        schedulerRelease(online.Data)
-        return .Some(status)
+    fn trimDue(self) bool {
+        const reader = NewScheduler(self.Root)
+        const content = reader.Read("/var/lib/sinty-scheduler/trim", 32) else error { return true }
+        const last = parse.I64(texts.TrimSpace(content)) else error { return true }
+        now() - last >= 86400
     }
-}
 
-fn readPower(kind SchedulerFile, online SchedulerFile, previous i32) i32 {
-    const kindText = trimKernel(span(kind.Data, boundedLength(kind.Count, 16)))
-    const flag = trimKernel(span(online.Data, boundedLength(online.Count, 8)))
-    // SAFETY: the allocation includes both spans and a separating byte.
-    unsafe {
-        const count = kindText.Count + flag.Count + 1
-        const data = schedulerBuffer(count)
-        copyClassBytes(data, kindText.Data, kindText.Count)
-        *(data + kindText.Count) = 32
-        copyClassBytes(data + kindText.Count + 1, flag.Data, flag.Count)
-        const status = MainsEntry(previous, data, count)
-        schedulerRelease(data)
-        return status
-    }
-}
-
-fn trimDue() bool {
-    // SAFETY: the state file lives through the bounded read and parse.
-    unsafe {
-        var file = SchedulerFile { Data = null<*u8>() Count = 0 }
-        if schedulerReadFile(cString("/var/lib/sinty-scheduler/trim"), &file) == 0 return true
-        const value = trimKernel(span(file.Data, boundedLength(file.Count, 32)))
-        const timestamp = signedDecimal(value)
-        schedulerRelease(file.Data)
-        match timestamp {
-            None: { return true }
-            Some(last): { return schedulerNow() - last >= 86400 }
-        }
-    }
-    true
-}
-
-fn signedDecimal(value ByteSpan) Option<i64> {
-    if value.Count == 0 return .None
-    const first = byteAt(value, 0)
-    const sign = first == 43 || first == 45
-    const start usize = 1 if sign else 0
-    if start == value.Count return .None
-    match decimalMagnitude(subspan(value, start, value.Count)) {
-        None: { return .None }
-        Some(number): { return signedMagnitude(number, first == 45) }
-    }
-    .None
-}
-
-fn signedMagnitude(value u64, negative bool) Option<i64> {
-    if negative && value == 9223372036854775808 {
-        return .Some(-9223372036854775807 - 1)
-    }
-    const narrowed = i64.From(value) else error {
-        return .None
-    }
-    if negative return .Some(-narrowed)
-    .Some(narrowed)
-}
-
-fn trimDisk(dir *const u8, size u64) void {
-    // SAFETY: dir is a terminated mount path and the file descriptor is closed on all paths.
-    unsafe {
-        const fd = schedulerTrimOpen(dir)
-        if fd < 0 return
-        var start u64 = 0
+    fn trimChunk(&self) u64 {
         const chunk u64 = 17179869184
-        while start < size {
-            if !schedulerTrimChunk(fd, start, chunk, 65536) {
-                schedulerTrimWarning(start)
-                schedulerClose(fd)
-                return
+        const trimmed = linux.Trim(self.Root + self.Dir, self.TrimAt, chunk, 65536)
+        match trimmed {
+            Ok: {}
+            Err(error): {
+                const stopped = "warning: trim stopped at " + format.U64(self.TrimAt) + "\n"
+                discard io.WriteStderrText(stopped)
+                self.TrimSize = 0
+                return 30
             }
-            schedulerSleep(5)
-            start += chunk
         }
-        saveTrimTime()
-        schedulerClose(fd)
+        self.TrimAt += chunk
+        if self.TrimAt < self.TrimSize return 5
+        self.TrimSize = 0
+        const directory = self.Root + "/var/lib/sinty-scheduler"
+        match sysfiles.WriteAtomic(directory + "/trim", format.I64(now()) + "\n", 420) {
+            Ok: { discard linux.SyncPath(directory) }
+            Err(message): { discard io.WriteStderrText("warning: " + message + "\n") }
+        }
+        30
+    }
+
+    fn saveNVMe(self) void {
+        const controller = NVMeController(self.Device)
+        if controller == "" || text.ByteLen(controller) > 58 return
+        const node = self.Root + "/dev/" + controller
+        const identify = linux.NVMeIdentify(node) else error { return }
+        const health = linux.NVMeHealthLog(node) else error { return }
+        const report = NVMeReport(identify, health)
+        const directory = self.Root + "/run/sinty-scheduler"
+        discard sysfiles.MakeDirectories(directory)
+        discard sysfiles.WriteAtomic(directory + "/" + controller, report, 420)
     }
 }
 
-fn saveTrimTime() void {
-    // SAFETY: one sign, 19 digits and newline fit in the allocated buffer.
-    unsafe {
-        const data = schedulerBuffer(32)
-        var buffer = NvmeReportBuffer { Data = data Capacity = 32 }
-        const now = schedulerNow()
-        reportTime(&buffer, now)
-        schedulerPersist(cString("/var/lib/sinty-scheduler/trim"), data, buffer.Written)
-        schedulerRelease(data)
-    }
+fn NewCare(root String) Care {
+    Care { Root = text.Copy(root) }
 }
 
-fn reportTime(&buffer NvmeReportBuffer, value i64) void {
-    var magnitude u64 = 0
-    if value < 0 {
-        writeReportByte(&buffer, 45)
-        const lower = u64.From(-(value + 1)) else error {
-            panic("trim timestamp magnitude is unsigned")
-        }
-        magnitude = lower + 1
-    } else {
-        const exact = u64.From(value) else error {
-            panic("trim timestamp is nonnegative")
-        }
-        magnitude = exact
-    }
-    reportValue(&buffer, magnitude, 10)
-}
-
-fn saveNvme(device *const u8) void {
-    // SAFETY: the controller slice is bounded by the original device name.
-    unsafe {
-        const count = NvmeController(device, terminatedLength(device))
-        if count == 0 || count > 58 return
-        const controller = copyTerminated(span(device, count))
-        const path = schedulerJoinPath(cString("/dev/"), controller, cString(""))
-        var pages = NvmePages { Identify = null<*u8>() Health = null<*u8>() }
-        const read = schedulerNvmePages(path, &pages)
-        schedulerRelease(path)
-        if read {
-            writeNvmeReport(controller, pages)
-            schedulerNvmeRelease(&pages)
-        }
-        schedulerRelease(controller)
-    }
-}
-
-fn writeNvmeReport(controller *const u8, pages NvmePages) void {
-    // SAFETY: the native adapter provides complete aligned pages for the duration of this call.
-    unsafe {
-        const report = schedulerBuffer(512)
-        const count = NvmeReport(report, 512, pages.Identify, pages.Health)
-        if count != 0 {
-            const base = cString("/run/sinty-scheduler/")
-            const path = schedulerJoinPath(base, controller, cString(""))
-            schedulerSaveNvme(path, report, count)
-            schedulerRelease(path)
-        }
-        schedulerRelease(report)
-    }
+fn now() i64 {
+    const seconds = i64.From(time.Now().Unix()) else error { return 0 }
+    seconds
 }

@@ -46,15 +46,16 @@ to `background` even while they are in focus. In the cgroup table such an entry 
   attaches it to solid-state disks and marks dsh cgroups as background. Enabling
   requires the `dev.sinty.scheduler.manage` polkit action. Local users may set classes
   only on cgroups in their own slice.
-- `scheduler-core/`: the scheduler policy and Linux integration used by the service.
+- `scheduler-core/`: the `sinty.scheduler` package: queue attachment, cgroup classes,
+  saved state, statistics and f2fs disk care, with tests against a fake sysfs tree.
 - `tests/`: the release check, a VM that writes 5 GB while a probe measures fsync and
   reads with and without the scheduler. With `GATE_ARGS=GATE_CLASSES=1` it instead
   checks which class the flushes of focused, unfocused and fsync-heavy cgroups land in.
 
 ## Build
 
-Requires the Foundation SDK (1.0.1 or later), Foundation Build, a C compiler,
-pkg-config, and GLib. The module builds against the kernel tree of the target.
+Requires the Foundation SDK (1.1.0 or later) and Foundation Build. The module builds
+against the kernel tree of the target. The release check needs gcc, qemu and mkfs.f2fs.
 
 ```sh
 make

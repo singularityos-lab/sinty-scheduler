@@ -1,20 +1,13 @@
-package sinty.schedulerwire
+package sinty.schedd
 
 import busservice
 import dbus
 import linux
+import sinty.scheduler
 import std.collections
 import std.fs
 import std.io
 import texts
-
-extern c fn schedulerInstalled() bool as sinty_scheduler_installed
-extern c fn schedulerEnabled() bool as sinty_scheduler_enabled
-extern c fn schedulerLoaded() bool as sinty_scheduler_loaded
-extern c fn schedulerRestore() bool as sinty_scheduler_restore
-extern c fn schedulerLimitsInit() void as sinty_scheduler_limits_init
-extern c fn schedulerStartCare() void as sinty_scheduler_start_care
-extern c fn schedulerScan() void as sinty_scheduler_scan
 
 fn schedulerObject() busservice.Object {
     busservice.Object {
@@ -45,10 +38,10 @@ fn describeScheduler(object busservice.Object) String {
     schema.Text()
 }
 
-fn schedulerProperties() busservice.Values {
+fn schedulerProperties(sched scheduler.Scheduler) busservice.Values {
     var values = busservice.NoValues()
-    values.Flag("Installed", schedulerInstalled())
-    values.Flag("Enabled", schedulerEnabled() && schedulerLoaded())
+    values.Flag("Installed", sched.Installed())
+    values.Flag("Enabled", sched.Enabled && sched.Loaded())
     values
 }
 
@@ -63,6 +56,7 @@ fn machineID() String {
 fn wireReply(
     &bus busservice.Bus,
     &state Announcements,
+    sched scheduler.Scheduler,
     object busservice.Object,
     description String,
     id String,
@@ -71,8 +65,8 @@ fn wireReply(
     match object.Route(call) {
         Peer: busservice.PeerReply(call, id)
         Introspect: object.Described(call, description)
-        Properties: object.ReadOnly(call, schedulerProperties())
-        Method: schedulerMethod(&bus, &state, call)
+        Properties: object.ReadOnly(call, schedulerProperties(sched))
+        Method: schedulerMethod(&bus, &state, sched, call)
         NoMethod: busservice.UnknownMethod(call)
         NoInterface: busservice.UnknownInterface(call)
     }
@@ -81,6 +75,7 @@ fn wireReply(
 fn handleCall(
     &bus busservice.Bus,
     &state Announcements,
+    &sched scheduler.Scheduler,
     &pending collections.Queue<own Authorization>,
     object busservice.Object,
     description String,
@@ -92,22 +87,23 @@ fn handleCall(
         _: false
     }
     if method && call.Member == "SetEnabled" {
-        match requestEnable(&bus, &pending, object, call) {
+        match requestEnable(&bus, &sched, &pending, object, call) {
             None: {}
             Some(reply): { bus.Answer(call, $reply) }
         }
         return
     }
     if method && call.Member == "SetClasses" {
-        bus.Answer(call, classesReply(&bus, call))
+        bus.Answer(call, classesReply(&bus, sched, call))
         return
     }
-    bus.Answer(call, wireReply(&bus, &state, object, description, id, call))
+    bus.Answer(call, wireReply(&bus, &state, sched, object, description, id, call))
 }
 
 fn handleMessage(
     &bus busservice.Bus,
     &state Announcements,
+    &sched scheduler.Scheduler,
     &pending collections.Queue<own Authorization>,
     object busservice.Object,
     description String,
@@ -115,7 +111,7 @@ fn handleMessage(
     message dbus.Message
 ) void {
     if message.IsCall() {
-        handleCall(&bus, &state, &pending, object, description, id, message)
+        handleCall(&bus, &state, &sched, &pending, object, description, id, message)
         return
     }
     if message.IsSignal() {
@@ -123,34 +119,57 @@ fn handleMessage(
         return
     }
     if message.IsReturn() || message.IsFailure() {
-        finishAuthorization(&bus, &pending, object, message)
+        finishAuthorization(&bus, &sched, &pending, object, message)
     }
 }
 
-struct ScanTimer {
-    Deadline u64 = 0
+struct Timers {
+    Scan u64 = 0
+    Care u64 = 0
 }
 
-fn scanWhenDue(&scan ScanTimer) i64 {
-    if !schedulerEnabled() {
-        scan.Deadline = 0
-        return -1
-    }
-    const now = linux.MonotonicMicroseconds()
-    if scan.Deadline == 0 {
-        scan.Deadline = now + 2000000
-    }
-    if scan.Deadline <= now {
-        schedulerScan()
-        scan.Deadline = now + 2000000
-    }
-    const wait = i64.From((scan.Deadline - now + 999) / 1000) else { return 2000 }
+fn untilDue(deadline u64, now u64) i64 {
+    if deadline <= now return 0
+    const wait = i64.From((deadline - now + 999) / 1000) else { return 2000 }
     wait
 }
 
+fn earlier(left i64, right i64) i64 {
+    if left < 0 return right
+    if right < 0 return left
+    left if left < right else right
+}
+
+fn runTimers(&timers Timers, &sched scheduler.Scheduler, &care scheduler.Care) i64 {
+    const now = linux.MonotonicMicroseconds()
+    if timers.Care != 0 && timers.Care <= now {
+        const seconds = care.Step()
+        timers.Care = 0
+        if seconds > 0 {
+            timers.Care = now + seconds * 1000000
+        }
+    }
+    var wait i64 = -1
+    if timers.Care != 0 {
+        wait = untilDue(timers.Care, now)
+    }
+    if !sched.Enabled {
+        timers.Scan = 0
+        return wait
+    }
+    if timers.Scan == 0 {
+        timers.Scan = now + 2000000
+    }
+    if timers.Scan <= now {
+        sched.Scan()
+        timers.Scan = now + 2000000
+    }
+    earlier(wait, untilDue(timers.Scan, now))
+}
+
 fn main() i32 {
-    schedulerLimitsInit()
-    if !schedulerRestore() {
+    var sched = scheduler.NewScheduler("")
+    if !sched.Restore() {
         discard io.WriteStderrText("warning: could not restore scheduler state\n")
     }
     const started = busservice.StartService("dev.sinty.Scheduler")
@@ -169,10 +188,10 @@ fn main() i32 {
     }
     var state = Announcements { Processes = collections.NewQueue<own AnnouncedProcess>() }
     var pending = collections.NewQueue<own Authorization>()
-    var scan = ScanTimer {}
-    schedulerStartCare()
+    var care = scheduler.NewCare("")
+    var timers = Timers { Care = linux.MonotonicMicroseconds() }
     while true {
-        var wait = scanWhenDue(&scan)
+        var wait = runTimers(&timers, &sched, &care)
         if !pending.IsEmpty() && (wait < 0 || wait > 250) {
             wait = 250
         }
@@ -183,7 +202,7 @@ fn main() i32 {
         }
         if !ready.Arrived continue
         const message = bus.Next() else { return 1 }
-        handleMessage(&bus, &state, &pending, object, description, id, message)
+        handleMessage(&bus, &state, &sched, &pending, object, description, id, message)
     }
     0
 }

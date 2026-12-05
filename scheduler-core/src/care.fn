@@ -1,288 +1,132 @@
 package sinty.scheduler
 
-struct CareMount {
-    DeviceStart usize
-    DeviceLength usize
-    DirStart usize
-    DirLength usize
+import std.bytes
+import std.parse
+import std.text
+import texts
+
+struct Mount {
+    Device String
+    Dir String
 }
 
-struct MountReader {
-    Offset usize = 0
-}
-
-struct MountFields {
-    Source ByteSpan
-    Dir ByteSpan
-    Kind ByteSpan
-}
-
-fn nextMountField(line ByteSpan, &reader MountReader) ByteSpan {
-    var from = reader.Offset
-    while from < line.Count && byteAt(line, from) == 32 {
-        from += 1
+fn F2fsMount(content String) Mount {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 3 || fields.At(2) != "f2fs" continue
+        const source = fields.At(0)
+        if !text.StartsWith(source, "/dev/") continue
+        return Mount { Device = leafOf(source) Dir = fields.At(1) }
     }
-    const end = findByte(line, 32, from)
-    reader.Offset = end
-    subspan(line, from, end)
+    Mount { Device = "" Dir = "" }
 }
 
-fn mountFields(line ByteSpan) MountFields {
-    var reader = MountReader {}
-    const source = nextMountField(line, &reader)
-    const dir = nextMountField(line, &reader)
-    const kind = nextMountField(line, &reader)
-    MountFields { Source = source Dir = dir Kind = kind }
-}
-
-extern c fn F2fsMount(
-    data *const u8,
-    size usize,
-    &mount CareMount
-) bool as sinty_scheduler_f2fs_mount {
-    const text = span(data, size)
-    var reader = LineReader {}
-    while reader.Offset < size {
-        const start = reader.Offset
-        const line = nextLine(text, &reader)
-        const fields = mountFields(line)
-        if !isF2fsMount(fields) continue
-        return describeMount(line, start, fields, &mount)
-    }
-    false
-}
-
-fn isF2fsMount(fields MountFields) bool {
-    // SAFETY: the parser comparisons only read the supplied spans and static literals.
-    unsafe {
-        return equals(fields.Kind, cString("f2fs"), 4) &&
-            startsWith(fields.Source, cString("/dev/"), 5)
-    }
-}
-
-fn describeMount(line ByteSpan, start usize, fields MountFields, &mount CareMount) bool {
-    var from usize = 0
-    while from < line.Count && byteAt(line, from) == 32 {
-        from += 1
-    }
-    var leaf usize = 0
-    match lastByte(fields.Source, 47) {
-        None: { return false }
-        Some(slash): { leaf = slash + 1 }
-    }
-    mount.DeviceStart = start + from + leaf
-    mount.DeviceLength = fields.Source.Count - leaf
-    from += fields.Source.Count
-    while from < line.Count && byteAt(line, from) == 32 {
-        from += 1
-    }
-    mount.DirStart = start + from
-    mount.DirLength = fields.Dir.Count
-    true
-}
-
-struct CareBand {
+struct Band {
     Low u64
     High u64
 }
 
-extern c fn Band(total u64, available u64, &out CareBand) void as sinty_scheduler_band {
-    out.Low = minimum(total * 10 / 100, available * 40 / 100)
-    out.High = minimum(total * 15 / 100, available * 60 / 100)
+fn NewBand(total u64, available u64) Band {
+    Band {
+        Low = smaller(total * 10 / 100, available * 40 / 100)
+        High = smaller(total * 15 / 100, available * 60 / 100)
+    }
 }
 
-fn minimum(left u64, right u64) u64 {
+fn smaller(left u64, right u64) u64 {
     left if left < right else right
 }
 
-extern c fn Collect(
-    running bool,
-    free u64,
-    low u64,
-    high u64
-) bool as sinty_scheduler_collect {
-    if free < low return true
-    if free >= high return false
+fn Collect(running bool, free u64, band Band) bool {
+    if free < band.Low return true
+    if free >= band.High return false
     running
 }
 
-extern c fn Tidy(
-    running bool,
-    free u64,
-    available u64,
-    total u64
-) bool as sinty_scheduler_tidy {
+fn Tidy(running bool, free u64, available u64, total u64) bool {
     if total == 0 || available * 100 >= total * 30 return false
     if free * 100 < available * 80 return true
     if free * 100 >= available * 90 return false
     running
 }
 
-extern c fn CollectOnBattery(
-    running bool,
-    free u64,
-    low u64
-) bool as sinty_scheduler_collect_on_battery {
+fn CollectOnBattery(running bool, free u64, low u64) bool {
     if free < low / 4 return true
     if free >= low return false
     running
 }
 
-extern c fn MainsEntry(
-    current i32,
-    data *const u8,
-    size usize
-) i32 as sinty_scheduler_mains_entry {
+fn MainsEntry(current i32, kind String, online String) i32 {
     if current > 0 return current
-    const text = span(data, size)
-    const split = findByte(text, 32, 0)
-    const kind = subspan(text, 0, split)
-    // SAFETY: power supply types exist as process-lifetime literals.
-    unsafe {
-        if equals(kind, cString("Battery"), 7) return -1
-        if split == size return current
-        const end = findByte(text, 32, split + 1)
-        const online = subspan(text, split + 1, end)
-        if !equals(online, cString("1"), 1) return current
-        if equals(kind, cString("Mains"), 5) || equals(kind, cString("USB"), 3) {
-            return 1
-        }
-    }
+    if kind == "Battery" return -1
+    if online != "1" return current
+    if kind == "Mains" || kind == "USB" return 1
     current
 }
 
-extern c fn FullPressure(data *const u8, size usize) f64 as sinty_scheduler_full_pressure {
-    const value = span(data, size)
-    const position = findFullPressure(value)
-    if position == size return 0.0
-    const start = position + 11
-    const end = findByte(value, 32, start)
-    if end == size return 0.0
-    // SAFETY: the two delimiters were found within this buffer.
-    unsafe {
-        return parseNumber(data + start, end - start)
-    }
+fn FullPressure(content String) f64 {
+    const marker = "full avg10="
+    const found = texts.Cut(content, marker)
+    if !found.Found return 0.0
+    const number = texts.Cut(found.After, " ")
+    const value = parse.F64(number.Before) else error { return 0.0 }
+    value
 }
 
-fn findFullPressure(value ByteSpan) usize {
-    var offset usize = 0
-    // SAFETY: startsWith bounds each probe by the remaining span.
-    unsafe {
-        while offset < value.Count {
-            if startsWith(subspan(value, offset, value.Count), cString("full avg10="), 11) {
-                return offset
-            }
-            offset += 1
+fn NVMeController(device String) String {
+    if !text.StartsWith(device, "nvme") return ""
+    const size = text.ByteLen(device)
+    var index u64 = 4
+    while index < size {
+        if texts.ByteAt(device, index) == 110 {
+            if index == 4 return ""
+            return texts.Slice(device, 0, index)
         }
+        index += 1
     }
-    value.Count
+    ""
 }
 
-extern c fn NvmeController(data *const u8, size usize) usize as sinty_scheduler_nvme_controller {
-    const value = span(data, size)
-    // SAFETY: the prefix is a process-lifetime literal.
-    unsafe {
-        if !startsWith(value, cString("nvme"), 4) return 0
-    }
-    const end = findByte(value, 110, 4)
-    if end == size || end == 4 return 0
-    end
+fn NVMeReport(identify bytes.Bytes, health bytes.Bytes) String {
+    var out = ""
+    out = out + field("max_transfer_kib", maxTransfer(byteOf(identify, 77)))
+    out = out + field("hmb_preferred_kib", little(identify, 272, 4) * 4)
+    out = out + field("hmb_minimum_kib", little(identify, 276, 4) * 4)
+    out = out + field("power_states", byteOf(identify, 263) + 1)
+    out = out + field("autonomous_power", byteOf(identify, 265) & 1)
+    out = out + field("warning_kelvin", little(identify, 266, 2))
+    out = out + field("critical_kelvin", little(identify, 268, 2))
+    out = out + "optional_commands=0x" + texts.FormatUnsigned(little(identify, 520, 2), 16) + "\n"
+    out = out + field("volatile_cache", byteOf(identify, 525) & 1)
+    out = out + field("throttle_light_count", little(health, 216, 4))
+    out = out + field("throttle_heavy_count", little(health, 220, 4))
+    out = out + field("throttle_light_seconds", little(health, 224, 4))
+    out + field("throttle_heavy_seconds", little(health, 228, 4))
 }
 
-struct NvmeReportBuffer {
-    Data *u8
-    Capacity usize
-    Written usize = 0
-    Overflow bool = false
+fn field(name String, value u64) String {
+    name + "=" + texts.FormatUnsigned(value, 10) + "\n"
 }
 
-fn writeReportByte(&buffer NvmeReportBuffer, byte u8) void {
-    if buffer.Written == buffer.Capacity {
-        buffer.Overflow = true
-        return
-    }
-    // SAFETY: Written remains inside Capacity.
-    unsafe {
-        *(buffer.Data + buffer.Written) = byte
-    }
-    buffer.Written += 1
+fn byteOf(data bytes.Bytes, index u64) u64 {
+    const value = data.At(index) else error { return 0 }
+    value
 }
 
-fn reportKey(&buffer NvmeReportBuffer, key *const u8) void {
-    var offset usize = 0
-    // SAFETY: keys are terminated static literals.
-    unsafe {
-        while *(key + offset) != 0 {
-            writeReportByte(&buffer, *(key + offset))
-            offset += 1
-        }
-    }
-}
-
-fn reportValue(&buffer NvmeReportBuffer, value u64, radix u64) void {
-    var scale u64 = 1
-    while value / scale >= radix {
-        scale *= radix
-    }
-    var remaining = value
-    while scale > 0 {
-        const digit = remaining / scale
-        const ascii = u8.From(digit) else error {
-            panic("report digit is bounded by its radix")
-        }
-        const offset u8 = 48 if ascii < 10 else 87
-        writeReportByte(&buffer, ascii + offset)
-        remaining %= scale
-        scale /= radix
-    }
-    writeReportByte(&buffer, 10)
-}
-
-fn reportField(&buffer NvmeReportBuffer, key *const u8, value u64, radix u64) void {
-    reportKey(&buffer, key)
-    reportValue(&buffer, value, radix)
-}
-
-fn littleEndian(data ByteSpan, offset usize, count usize) u64 {
+fn little(data bytes.Bytes, offset u64, count u64) u64 {
     var result u64 = 0
-    var i = count
-    while i > 0 {
-        i -= 1
-        result = (result << 8) | u64.From(byteAt(data, offset + i))
+    var index = count
+    while index > 0 {
+        index -= 1
+        result = (result << 8) | byteOf(data, offset + index)
     }
     result
 }
 
-fn maxTransfer(mdts u8) u64 {
+fn maxTransfer(mdts u64) u64 {
     if mdts == 0 return 0
-    return 4 << minimum(u64.From(mdts), 32)
-}
-
-extern c fn NvmeReport(
-    output *u8,
-    capacity usize,
-    identify *const u8,
-    health *const u8
-) usize as sinty_scheduler_nvme_report {
-    const info = span(identify, 4096)
-    const stats = span(health, 512)
-    var buffer = NvmeReportBuffer { Data = output Capacity = capacity }
-    // SAFETY: the ABI requires complete NVMe Identify Controller and SMART pages.
-    unsafe {
-        reportField(&buffer, cString("max_transfer_kib="), maxTransfer(byteAt(info, 77)), 10)
-        reportField(&buffer, cString("hmb_preferred_kib="), littleEndian(info, 272, 4) * 4, 10)
-        reportField(&buffer, cString("hmb_minimum_kib="), littleEndian(info, 276, 4) * 4, 10)
-        reportField(&buffer, cString("power_states="), u64.From(byteAt(info, 263)) + 1, 10)
-        reportField(&buffer, cString("autonomous_power="), u64.From(byteAt(info, 265) & 1), 10)
-        reportField(&buffer, cString("warning_kelvin="), littleEndian(info, 266, 2), 10)
-        reportField(&buffer, cString("critical_kelvin="), littleEndian(info, 268, 2), 10)
-        reportField(&buffer, cString("optional_commands=0x"), littleEndian(info, 520, 2), 16)
-        reportField(&buffer, cString("volatile_cache="), u64.From(byteAt(info, 525) & 1), 10)
-        reportField(&buffer, cString("throttle_light_count="), littleEndian(stats, 216, 4), 10)
-        reportField(&buffer, cString("throttle_heavy_count="), littleEndian(stats, 220, 4), 10)
-        reportField(&buffer, cString("throttle_light_seconds="), littleEndian(stats, 224, 4), 10)
-        reportField(&buffer, cString("throttle_heavy_seconds="), littleEndian(stats, 228, 4), 10)
-    }
-    if buffer.Overflow return 0
-    buffer.Written
+    4 << smaller(mdts, 32)
 }

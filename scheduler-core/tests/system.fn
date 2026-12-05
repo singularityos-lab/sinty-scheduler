@@ -1,0 +1,135 @@
+package sinty.scheduler
+
+import std.env
+import std.fs
+import sysfiles
+
+fn fakeRoot() String {
+    const found = env.Get("TMPDIR") else error { panic("environment") }
+    const parent = match found {
+        None: "/tmp"
+        Some(value): value
+    }
+    const made = fs.CreateTempDirectory(parent, "scheduler-") else error {
+        panic("temporary directory")
+    }
+    made
+}
+
+fn put(root String, path String, content String) void {
+    const written = sysfiles.WriteAtomic(root + path, content, 420)
+    match written {
+        Ok: {}
+        Err(message): panic(message)
+    }
+}
+
+fn readBack(root String, path String) String {
+    const content = fs.ReadTextSync(root + path, 4096) else error { return "" }
+    content
+}
+
+fn drop(root String) void {
+    discard fs.RemoveTree(root, 10000, 32)
+}
+
+fn disk(root String, name String, rotational String) void {
+    put(root, "/sys/block/" + name + "/queue/rotational", rotational + "\n")
+    put(root, "/sys/block/" + name + "/queue/scheduler", "[none] sinty kyber\n")
+    put(root, "/sys/block/" + name + "/queue/max_sectors_kb", "1280\n")
+}
+
+test "solid state disks take the scheduler and get their limit back" {
+    const root = fakeRoot()
+    disk(root, "nvme0n1", "0")
+    disk(root, "sda", "1")
+    disk(root, "loop0", "0")
+    var sched = NewScheduler(root)
+    sched.Attach()
+    expect(readBack(root, "/sys/block/nvme0n1/queue/scheduler") == "sinty")
+    expect(readBack(root, "/sys/block/nvme0n1/queue/max_sectors_kb") == "512")
+    expect(sched.Limit("nvme0n1") == "1280\n")
+    expect(readBack(root, "/sys/block/sda/queue/scheduler") == "[none] sinty kyber\n")
+    expect(readBack(root, "/sys/block/loop0/queue/scheduler") == "[none] sinty kyber\n")
+    put(root, "/sys/block/nvme0n1/queue/scheduler", "none [sinty] kyber\n")
+    sched.Detach()
+    expect(readBack(root, "/sys/block/nvme0n1/queue/scheduler") == "none")
+    expect(readBack(root, "/sys/block/nvme0n1/queue/max_sectors_kb") == "1280\n")
+    expect(sched.Limit("nvme0n1") == "")
+    drop(root)
+}
+
+test "session shells are marked as background once" {
+    const root = fakeRoot()
+    put(root, "/sys/kernel/sinty_scheduler/classes", "")
+    const slice = root + "/sys/fs/cgroup/user.slice/user-1001.slice"
+    discard sysfiles.MakeDirectories(slice + "/session-2.scope/init")
+    discard sysfiles.MakeDirectories(slice + "/app.slice/app-x.scope")
+    var sched = NewScheduler(root)
+    sched.ScanScopes()
+    const path = "/user.slice/user-1001.slice/session-2.scope/init"
+    expect(readBack(root, "/sys/kernel/sinty_scheduler/classes") == "background " + path)
+    expect(sched.MarkedCount() == 1)
+    put(root, "/sys/kernel/sinty_scheduler/classes", "")
+    sched.ScanScopes()
+    expect(readBack(root, "/sys/kernel/sinty_scheduler/classes") == "")
+    drop(root)
+}
+
+test "a classified heavy writer gets the fsync flag" {
+    const root = fakeRoot()
+    put(root, "/sys/kernel/sinty_scheduler/classes", "")
+    put(root, "/usr/share/sinty-scheduler/fsync-heavy.conf", "firefox\n")
+    const sched = NewScheduler(root)
+    const user = "/user.slice/user-1001.slice/app.slice/"
+    expect(sched.Classify(1001, "interactive", user + "app-firefox.scope"))
+    expect(readBack(root, "/sys/kernel/sinty_scheduler/classes") ==
+        "interactive,fsync " + user + "app-firefox.scope")
+    expect(sched.Classify(1001, "normal", user + "app-gedit.scope"))
+    const classes = readBack(root, "/sys/kernel/sinty_scheduler/classes")
+    expect(classes == "normal " + user + "app-gedit.scope")
+    expect(!sched.Classify(1002, "normal", user + "app-gedit.scope"))
+    expect(!sched.Classify(1001, "turbo", user + "app-gedit.scope"))
+    drop(root)
+}
+
+test "the enabled state survives a restart" {
+    const root = fakeRoot()
+    put(root, "/sys/kernel/sinty_scheduler/enable", "0")
+    put(root, "/sys/kernel/sinty_scheduler/classes", "")
+    var sched = NewScheduler(root)
+    expect(sched.Installed())
+    expect(sched.ChangeEnabled(true))
+    expect(readBack(root, "/sys/kernel/sinty_scheduler/enable") == "1")
+    expect(readBack(root, "/var/lib/sinty-scheduler/state") == "enabled=1\n")
+    var again = NewScheduler(root)
+    expect(again.Restore())
+    expect(again.Enabled)
+    expect(again.ChangeEnabled(false))
+    expect(readBack(root, "/sys/kernel/sinty_scheduler/enable") == "0")
+    expect(readBack(root, "/sys/kernel/sinty_scheduler/classes") == "clear")
+    expect(readBack(root, "/var/lib/sinty-scheduler/state") == "enabled=0\n")
+    drop(root)
+}
+
+test "enabling without the module fails and keeps the old state" {
+    const root = fakeRoot()
+    var sched = NewScheduler(root)
+    expect(!sched.ChangeEnabled(true))
+    expect(!sched.Enabled)
+    expect(readBack(root, "/var/lib/sinty-scheduler/state") == "")
+    drop(root)
+}
+
+test "statistics add up across disks and keep the worst tail" {
+    const root = fakeRoot()
+    disk(root, "nvme0n1", "0")
+    disk(root, "nvme1n1", "0")
+    put(root, "/sys/block/nvme0n1/queue/iosched/stats", "dispatched 10\nread_p99_us 300\n")
+    put(root, "/sys/block/nvme1n1/queue/iosched/stats", "dispatched 5\nread_p99_us 900\nbad\n")
+    const stats = NewScheduler(root).Stats()
+    expect(stats.Value("dispatched") == 15)
+    expect(stats.Value("read_p99_us") == 900)
+    expect(stats.Len() == 2)
+    drop(root)
+}
