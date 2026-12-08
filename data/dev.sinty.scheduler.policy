@@ -5,7 +5,7 @@
   <vendor>Sinty OS</vendor>
   <action id="dev.sinty.scheduler.manage">
     <description>Manage Sinty Scheduler</description>
-    <message>Authentication is required to change Sinty Scheduler.</message>
+    <message>Authenticate to change Sinty Scheduler</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
